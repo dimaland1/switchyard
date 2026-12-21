@@ -20,7 +20,7 @@ models:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Listen != ":8080" || c.MaxBodyBytes != 4<<20 {
+	if c.Listen != ":4000" || c.MaxBodyBytes != 4<<20 {
 		t.Fatalf("defaults not applied: %+v", c)
 	}
 	b := c.Backends[0]
@@ -55,5 +55,11 @@ models:
 func TestUnknownField(t *testing.T) {
 	if _, err := Parse([]byte("listen: :1\nbakends: []\n")); err == nil {
 		t.Fatal("a misspelled key must be rejected")
+	}
+}
+
+func TestExampleConfigIsValid(t *testing.T) {
+	if _, err := Load("../../switchyard.example.yaml"); err != nil {
+		t.Fatal(err)
 	}
 }

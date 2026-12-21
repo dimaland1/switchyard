@@ -1,0 +1,21 @@
+version: "2"
+
+linters:
+  enable:
+    - bodyclose
+    - errorlint
+    - misspell
+    - nolintlint
+    - unconvert
+  settings:
+    errcheck:
+      # Closing a response body or a listener has no useful error to act on.
+      exclude-functions:
+        - (io.Closer).Close
+        - (io.ReadCloser).Close
+        - (net.Listener).Close
+  exclusions:
+    rules:
+      # Test helpers close response bodies through t.Cleanup.
+      - path: _test\.go
+        linters: [bodyclose]

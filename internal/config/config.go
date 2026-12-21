@@ -83,7 +83,7 @@ func Parse(data []byte) (*Config, error) {
 
 func (c *Config) applyDefaults() {
 	if c.Listen == "" {
-		c.Listen = ":8080"
+		c.Listen = ":4000"
 	}
 	if c.ShutdownTimeout == 0 {
 		c.ShutdownTimeout = 30 * time.Second
