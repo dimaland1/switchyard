@@ -13,13 +13,17 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/dimaland1/switchyard/internal/auth"
 	"github.com/dimaland1/switchyard/internal/backend"
 	"github.com/dimaland1/switchyard/internal/cache"
 	"github.com/dimaland1/switchyard/internal/config"
 	"github.com/dimaland1/switchyard/internal/health"
+	"github.com/dimaland1/switchyard/internal/limits"
 	"github.com/dimaland1/switchyard/internal/metrics"
 	"github.com/dimaland1/switchyard/internal/router"
 	"github.com/dimaland1/switchyard/internal/server"
+	"github.com/dimaland1/switchyard/internal/store"
+	"github.com/dimaland1/switchyard/internal/usage"
 )
 
 // App is a configured gateway.
@@ -29,10 +33,13 @@ type App struct {
 	backends []*backend.Backend
 	metrics  *metrics.Metrics
 	server   *server.Server
+	store    *store.Store  // nil without a database
+	usage    *usage.Writer // nil without a database
 }
 
-// New builds the gateway from its configuration.
-func New(cfg *config.Config, log *slog.Logger) (*App, error) {
+// New builds the gateway from its configuration. With a database it
+// connects, and migrates if migrate_on_start is set.
+func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error) {
 	a := &App{cfg: cfg, log: log}
 	byName := map[string]*backend.Backend{}
 	for _, bc := range cfg.Backends {
@@ -42,6 +49,39 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 	}
 	a.metrics = metrics.New(a.backends)
 	opts := server.Options{Metrics: a.metrics}
+
+	switch {
+	case cfg.Database.URL != "":
+		st, err := store.Open(ctx, cfg.Database.URL)
+		if err != nil {
+			return nil, err
+		}
+		a.store = st
+		if cfg.Database.MigrateOnStart {
+			applied, err := st.Migrate(ctx)
+			if err != nil {
+				st.Close()
+				return nil, err
+			}
+			for _, m := range applied {
+				log.Info("migration applied", "name", m)
+			}
+		}
+		opts.Auth = auth.NewDB(st, cfg.Auth.CacheTTL)
+		opts.Quota = limits.NewQuota(st)
+		a.usage = usage.NewWriter(st, log, cfg.Usage.QueueSize, cfg.Usage.BatchSize, cfg.Usage.FlushInterval)
+		opts.Usage = a.usage
+		a.metrics.RegisterUsageWriter(a.usage)
+	case len(cfg.Auth.Keys) > 0:
+		static, err := auth.NewStatic(cfg.Auth.Keys)
+		if err != nil {
+			return nil, err
+		}
+		opts.Auth = static
+	default:
+		log.Warn("no database and no auth.keys: the gateway accepts requests without an API key")
+	}
+
 	if cfg.Cache.Enabled {
 		opts.Cache = cache.New(cfg.Cache.MaxEntries, cfg.Cache.MaxEntryBytes, cfg.Cache.TTL)
 	}
@@ -86,6 +126,19 @@ func (a *App) Run(ctx context.Context, ln, adminLn net.Listener) error {
 		defer wg.Done()
 		health.Run(bgCtx, a.backends, a.cfg.HealthCheck, a.log)
 	}()
+	// The usage writer gets its own context: it must keep running until the
+	// HTTP servers have finished their last requests, then drain.
+	usageCtx, stopUsage := context.WithCancel(context.Background())
+	defer stopUsage()
+	usageDone := make(chan struct{})
+	if a.usage != nil {
+		go func() {
+			defer close(usageDone)
+			a.usage.Run(usageCtx, 10*time.Second)
+		}()
+	} else {
+		close(usageDone)
+	}
 
 	servers := []*http.Server{newHTTPServer(a.Handler(adminLn == nil))}
 	listeners := []net.Listener{ln}
@@ -118,6 +171,11 @@ func (a *App) Run(ctx context.Context, ln, adminLn net.Listener) error {
 	}
 	stopBackground()
 	wg.Wait()
+	stopUsage()
+	<-usageDone
+	if a.store != nil {
+		a.store.Close()
+	}
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		errs = append(errs, serveErr)
 	}

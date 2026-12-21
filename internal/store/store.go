@@ -1,0 +1,192 @@
+// Package store is the PostgreSQL persistence layer: API keys, usage records
+// and schema migrations.
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// ErrNotFound is returned when a key does not exist.
+var ErrNotFound = errors.New("not found")
+
+// KeyPrefix starts every API key issued by Switchyard.
+const KeyPrefix = "sk-sy-"
+
+// Store wraps a connection pool.
+type Store struct {
+	pool *pgxpool.Pool
+}
+
+// Open connects and checks the connection.
+func Open(ctx context.Context, url string) (*Store, error) {
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := pool.Ping(pctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("database: %w", err)
+	}
+	return &Store{pool: pool}, nil
+}
+
+// Close closes the pool.
+func (s *Store) Close() { s.pool.Close() }
+
+// Pool exposes the pool to other packages of the gateway.
+func (s *Store) Pool() *pgxpool.Pool { return s.pool }
+
+// Key is an API key as stored.
+type Key struct {
+	ID              int64
+	Name            string
+	Prefix          string
+	RPM             int
+	DailyTokenQuota int64
+	CreatedAt       time.Time
+	RevokedAt       *time.Time
+}
+
+// HashKey returns the stored form of a key.
+func HashKey(key string) []byte {
+	h := sha256.Sum256([]byte(key))
+	return h[:]
+}
+
+// NewKey returns a random key: the prefix and 32 random bytes in base64url.
+func NewKey() string {
+	var b [32]byte
+	_, _ = rand.Read(b[:])
+	return KeyPrefix + base64.RawURLEncoding.EncodeToString(b[:])
+}
+
+// CreateKey stores a new key and returns it in clear, which is the only time
+// it is available.
+func (s *Store) CreateKey(ctx context.Context, name string, rpm int, dailyTokens int64) (string, *Key, error) {
+	plain := NewKey()
+	k := &Key{Name: name, Prefix: plain[:len(KeyPrefix)+6], RPM: rpm, DailyTokenQuota: dailyTokens}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO api_keys (name, prefix, key_hash, rpm_limit, daily_token_quota)
+		VALUES ($1, $2, $3, $4, $5) RETURNING id, created_at`,
+		name, k.Prefix, HashKey(plain), rpm, dailyTokens).Scan(&k.ID, &k.CreatedAt)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return "", nil, fmt.Errorf("a key named %q already exists", name)
+		}
+		return "", nil, err
+	}
+	return plain, k, nil
+}
+
+const keyColumns = `id, name, prefix, rpm_limit, daily_token_quota, created_at, revoked_at`
+
+func scanKey(row pgx.Row) (*Key, error) {
+	var k Key
+	err := row.Scan(&k.ID, &k.Name, &k.Prefix, &k.RPM, &k.DailyTokenQuota, &k.CreatedAt, &k.RevokedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &k, err
+}
+
+// KeyByHash finds a key, revoked or not.
+func (s *Store) KeyByHash(ctx context.Context, hash []byte) (*Key, error) {
+	return scanKey(s.pool.QueryRow(ctx, `SELECT `+keyColumns+` FROM api_keys WHERE key_hash = $1`, hash))
+}
+
+// ListKeys returns every key, oldest first.
+func (s *Store) ListKeys(ctx context.Context) ([]*Key, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+keyColumns+` FROM api_keys ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Key
+	for rows.Next() {
+		k, err := scanKey(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+// RevokeKey marks a key revoked. Revoking twice keeps the first date.
+func (s *Store) RevokeKey(ctx context.Context, name string) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE api_keys SET revoked_at = COALESCE(revoked_at, now()) WHERE name = $1`, name)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// TokensUsedSince sums prompt and completion tokens of a key since t.
+func (s *Store) TokensUsedSince(ctx context.Context, keyID int64, t time.Time) (int64, error) {
+	var n int64
+	err := s.pool.QueryRow(ctx, `
+		SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0)
+		FROM usage_records WHERE key_id = $1 AND created_at >= $2 AND NOT cached`, keyID, t).Scan(&n)
+	return n, err
+}
+
+// UsageRecord is one proxied request.
+type UsageRecord struct {
+	EventID          [16]byte
+	RequestID        string
+	KeyID            *int64
+	Model            string
+	Backend          string
+	Status           int
+	Stream           bool
+	Cached           bool
+	UsageReported    bool
+	PromptTokens     int
+	CompletionTokens int
+	Duration         time.Duration
+	TTFT             time.Duration
+	Time             time.Time
+}
+
+// InsertUsage writes records in one transaction. A record whose event id is
+// already stored is skipped, so retrying a batch is safe.
+func (s *Store) InsertUsage(ctx context.Context, recs []UsageRecord) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		return insertUsageTx(ctx, tx, recs)
+	})
+}
+
+func insertUsageTx(ctx context.Context, tx pgx.Tx, recs []UsageRecord) error {
+	b := &pgx.Batch{}
+	for _, r := range recs {
+		var ttft *int64
+		if r.TTFT > 0 {
+			v := r.TTFT.Milliseconds()
+			ttft = &v
+		}
+		b.Queue(`
+			INSERT INTO usage_records (event_id, request_id, key_id, model, backend, status, stream, cached,
+				usage_reported, prompt_tokens, completion_tokens, duration_ms, ttft_ms, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+			ON CONFLICT (event_id) DO NOTHING`,
+			r.EventID, r.RequestID, r.KeyID, r.Model, r.Backend, r.Status, r.Stream, r.Cached,
+			r.UsageReported, r.PromptTokens, r.CompletionTokens, r.Duration.Milliseconds(), ttft, r.Time)
+	}
+	return tx.SendBatch(ctx, b).Close()
+}

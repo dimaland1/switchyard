@@ -9,15 +9,19 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
+	"github.com/dimaland1/switchyard/internal/auth"
 	"github.com/dimaland1/switchyard/internal/backend"
 	"github.com/dimaland1/switchyard/internal/cache"
 	"github.com/dimaland1/switchyard/internal/config"
+	"github.com/dimaland1/switchyard/internal/limits"
 	"github.com/dimaland1/switchyard/internal/metrics"
 	"github.com/dimaland1/switchyard/internal/openai"
 	"github.com/dimaland1/switchyard/internal/router"
 	"github.com/dimaland1/switchyard/internal/sse"
+	"github.com/dimaland1/switchyard/internal/usage"
 )
 
 // maxUpstreamBody bounds a non-streaming upstream response held in memory.
@@ -25,8 +29,11 @@ const maxUpstreamBody = 32 << 20
 
 // Options are the optional collaborators of a Server.
 type Options struct {
-	Metrics *metrics.Metrics // created if nil
-	Cache   *cache.Cache     // nil disables caching
+	Metrics *metrics.Metrics   // created if nil
+	Cache   *cache.Cache       // nil disables caching
+	Auth    auth.Authenticator // nil: no authentication
+	Quota   *limits.Quota      // created if nil
+	Usage   *usage.Writer      // nil: usage only goes to logs and metrics
 }
 
 // Server serves the OpenAI-compatible API.
@@ -36,6 +43,10 @@ type Server struct {
 	log     *slog.Logger
 	metrics *metrics.Metrics
 	cache   *cache.Cache
+	auth    auth.Authenticator
+	limiter *limits.RateLimiter
+	quota   *limits.Quota
+	usage   *usage.Writer
 }
 
 // New builds a server.
@@ -43,14 +54,20 @@ func New(cfg *config.Config, rt *router.Router, log *slog.Logger, opts Options) 
 	if opts.Metrics == nil {
 		opts.Metrics = metrics.New(nil)
 	}
-	return &Server{cfg: cfg, router: rt, log: log, metrics: opts.Metrics, cache: opts.Cache}
+	if opts.Quota == nil {
+		opts.Quota = limits.NewQuota(nil)
+	}
+	return &Server{
+		cfg: cfg, router: rt, log: log, metrics: opts.Metrics, cache: opts.Cache,
+		auth: opts.Auth, limiter: limits.NewRateLimiter(), quota: opts.Quota, usage: opts.Usage,
+	}
 }
 
 // Handler returns the HTTP handler with all routes and middleware.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
-	mux.HandleFunc("GET /v1/models", s.handleModels)
+	mux.HandleFunc("POST /v1/chat/completions", s.authorize(s.handleChat))
+	mux.HandleFunc("GET /v1/models", s.authorize(s.handleModels))
 	mux.HandleFunc("GET /healthz", s.HandleHealthz)
 	mux.HandleFunc("GET /readyz", s.HandleReadyz)
 	return s.observe(mux)
@@ -119,6 +136,20 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info.KnownModel = true
+
+	if info.Key != nil {
+		ok, err := s.quota.Check(r.Context(), info.Key)
+		if err != nil {
+			s.log.Warn("quota check failed, request allowed", "request_id", info.ID, "key", info.Key.Name, "error", err)
+		}
+		if !ok {
+			s.metrics.Rejected.WithLabelValues("quota").Inc()
+			w.Header().Set("Retry-After", strconv.Itoa(secondsUntilUTCMidnight(time.Now())))
+			openai.WriteError(w, http.StatusTooManyRequests, openai.RateLimit, "insufficient_quota",
+				fmt.Sprintf("daily token quota of %d tokens exhausted for key %q", info.Key.DailyTokenQuota, info.Key.Name))
+			return
+		}
+	}
 
 	if s.serveFromCache(w, r, req) {
 		return

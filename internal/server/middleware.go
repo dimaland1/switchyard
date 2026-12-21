@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/dimaland1/switchyard/internal/auth"
 	"github.com/dimaland1/switchyard/internal/openai"
 )
 
@@ -22,6 +23,7 @@ type reqInfo struct {
 	KnownModel bool // Model is served by the gateway (safe as a metric label)
 	Cache      string
 	cacheKey   string
+	Key        *auth.Key
 	Model      string
 	Backend    string
 	Stream     bool
@@ -144,7 +146,11 @@ func (s *Server) logRequest(r *http.Request, rec *recorder, info *reqInfo, d tim
 	if info.Cache != "" {
 		attrs = append(attrs, slog.String("cache", info.Cache))
 	}
+	if info.Key != nil {
+		attrs = append(attrs, slog.String("key", info.Key.Name))
+	}
 	s.record(info, status, d)
+	s.account(info, status, d)
 	level := slog.LevelInfo
 	if status >= 500 {
 		level = slog.LevelWarn

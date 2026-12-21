@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -23,6 +24,9 @@ type Config struct {
 
 	HealthCheck HealthCheck `yaml:"health_check"`
 	Cache       Cache       `yaml:"cache"`
+	Database    Database    `yaml:"database"`
+	Auth        Auth        `yaml:"auth"`
+	Usage       Usage       `yaml:"usage"`
 
 	Backends []Backend `yaml:"backends"`
 	Models   []Model   `yaml:"models"`
@@ -34,6 +38,38 @@ type HealthCheck struct {
 	Interval           time.Duration `yaml:"interval"`
 	Timeout            time.Duration `yaml:"timeout"`
 	UnhealthyThreshold int           `yaml:"unhealthy_threshold"`
+}
+
+// Database configures PostgreSQL. Without a URL the gateway runs without
+// persistence: keys come from the file and usage only goes to logs and metrics.
+type Database struct {
+	URL            string `yaml:"url"`
+	MigrateOnStart bool   `yaml:"migrate_on_start"`
+}
+
+// Auth configures API keys. With a database, keys live in the api_keys table
+// and Keys must be empty. Without a database and without keys, the gateway
+// is open to anyone who can reach it.
+type Auth struct {
+	// CacheTTL bounds how long a revoked key keeps working.
+	CacheTTL time.Duration `yaml:"cache_ttl"`
+	Keys     []StaticKey   `yaml:"keys"`
+}
+
+// StaticKey is a key defined in the configuration. The key itself is read
+// from an environment variable so that it never sits in the file.
+type StaticKey struct {
+	Name            string `yaml:"name"`
+	KeyEnv          string `yaml:"key_env"`
+	RPM             int    `yaml:"rpm"`
+	DailyTokenQuota int64  `yaml:"daily_token_quota"`
+}
+
+// Usage configures the batched usage writer.
+type Usage struct {
+	QueueSize     int           `yaml:"queue_size"`
+	BatchSize     int           `yaml:"batch_size"`
+	FlushInterval time.Duration `yaml:"flush_interval"`
 }
 
 // Cache configures the response cache for deterministic requests.
@@ -95,8 +131,20 @@ func Load(path string) (*Config, error) {
 	return Parse(data)
 }
 
-// Parse decodes YAML, applies defaults and validates the result.
+var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// expandEnv replaces ${NAME} with the value of the environment variable NAME.
+// Only the braced form is expanded, so a lone $ in a value is left alone.
+func expandEnv(data []byte) []byte {
+	return envRef.ReplaceAllFunc(data, func(m []byte) []byte {
+		return []byte(os.Getenv(string(m[2 : len(m)-1])))
+	})
+}
+
+// Parse expands ${VAR} references, decodes YAML, applies defaults and
+// validates the result.
 func Parse(data []byte) (*Config, error) {
+	data = expandEnv(data)
 	var c Config
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -131,6 +179,18 @@ func (c *Config) applyDefaults() {
 	}
 	if c.HealthCheck.UnhealthyThreshold == 0 {
 		c.HealthCheck.UnhealthyThreshold = 3
+	}
+	if c.Auth.CacheTTL == 0 {
+		c.Auth.CacheTTL = 30 * time.Second
+	}
+	if c.Usage.QueueSize == 0 {
+		c.Usage.QueueSize = 10_000
+	}
+	if c.Usage.BatchSize == 0 {
+		c.Usage.BatchSize = 200
+	}
+	if c.Usage.FlushInterval == 0 {
+		c.Usage.FlushInterval = time.Second
 	}
 	if c.Cache.MaxEntries == 0 {
 		c.Cache.MaxEntries = 1000
@@ -204,6 +264,14 @@ func (c *Config) Validate() error {
 	}
 	if len(c.Models) == 0 {
 		errs = append(errs, errors.New("config: no models"))
+	}
+	if c.Database.URL != "" && len(c.Auth.Keys) > 0 {
+		errs = append(errs, errors.New("config: auth.keys cannot be used with a database; create keys with `switchyard keys create`"))
+	}
+	for _, k := range c.Auth.Keys {
+		if k.Name == "" || k.KeyEnv == "" {
+			errs = append(errs, errors.New("config: auth key needs name and key_env"))
+		}
 	}
 	return errors.Join(errs...)
 }

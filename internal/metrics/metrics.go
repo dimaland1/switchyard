@@ -20,6 +20,7 @@ type Metrics struct {
 	Fallbacks      *prometheus.CounterVec
 	UpstreamErrors *prometheus.CounterVec
 	Cache          *prometheus.CounterVec
+	Rejected       *prometheus.CounterVec
 }
 
 // New creates the metrics and gauges that read backend state directly.
@@ -56,8 +57,12 @@ func New(backends []*backend.Backend) *Metrics {
 			Name: "switchyard_cache_requests_total",
 			Help: "Response cache lookups by result (hit, miss, bypass).",
 		}, []string{"result"}),
+		Rejected: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "switchyard_rejected_total",
+			Help: "Requests refused by the gateway itself, by reason (auth, rate_limit, quota).",
+		}, []string{"reason"}),
 	}
-	m.Registry.MustRegister(m.Requests, m.Duration, m.TTFT, m.Tokens, m.Fallbacks, m.UpstreamErrors, m.Cache,
+	m.Registry.MustRegister(m.Requests, m.Duration, m.TTFT, m.Tokens, m.Fallbacks, m.UpstreamErrors, m.Cache, m.Rejected,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 
 	for _, b := range backends {
@@ -77,4 +82,30 @@ func New(backends []*backend.Backend) *Metrics {
 		)
 	}
 	return m
+}
+
+// UsageWriterStats is what the usage writer exposes.
+type UsageWriterStats interface {
+	QueueLen() int
+	Dropped() int64
+	Written() int64
+	FlushErrors() int64
+}
+
+// RegisterUsageWriter exports the usage writer's counters.
+func (m *Metrics) RegisterUsageWriter(w UsageWriterStats) {
+	m.Registry.MustRegister(
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "switchyard_usage_queue_length", Help: "Usage records waiting to be written.",
+		}, func() float64 { return float64(w.QueueLen()) }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "switchyard_usage_written_total", Help: "Usage records written to the database.",
+		}, func() float64 { return float64(w.Written()) }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "switchyard_usage_dropped_total", Help: "Usage records lost because the queue was full or at shutdown.",
+		}, func() float64 { return float64(w.Dropped()) }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "switchyard_usage_flush_errors_total", Help: "Failed attempts to write a batch of usage records.",
+		}, func() float64 { return float64(w.FlushErrors()) }),
+	)
 }

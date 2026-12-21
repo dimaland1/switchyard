@@ -63,3 +63,18 @@ func TestExampleConfigIsValid(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestEnvExpansion(t *testing.T) {
+	t.Setenv("SY_TEST_DB", "postgres://u:p@db/sy")
+	c, err := Parse([]byte(`
+database: {url: "${SY_TEST_DB}"}
+backends: [{name: a, base_url: "http://a/v1?x=$notexpanded"}]
+models: [{name: m, targets: [{backend: a, model: x}]}]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Database.URL != "postgres://u:p@db/sy" || c.Backends[0].BaseURL != "http://a/v1?x=$notexpanded" {
+		t.Fatalf("got %q %q", c.Database.URL, c.Backends[0].BaseURL)
+	}
+}
