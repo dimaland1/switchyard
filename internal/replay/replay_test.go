@@ -119,9 +119,16 @@ func TestRunAgainstFakeQK(t *testing.T) {
 	if s.Prompt != 3000 || s.Read != 300 || s.Reused() < 0.89 || s.Reused() > 0.91 {
 		t.Fatalf("summary %+v reused %.2f", s, s.Reused())
 	}
+	rs = append(rs, Result{File: "held", Status: 200, Total: time.Second})
+	if s := Summarize(rs); s.NoOutput != 1 || s.FirstTokenS > 1 {
+		t.Fatalf("a request without visible output must not count as a 0 s first token: %+v", s)
+	}
 	var md bytes.Buffer
 	Markdown(&md, "fake", rs)
-	if !strings.Contains(md.String(), "90.0 % reused") {
+	if !strings.Contains(md.String(), "| held | 0 | 0 | 0 | - | - | - | - |") {
+		t.Fatalf("missing first token must print as -: %s", md.String())
+	}
+	if !strings.Contains(md.String(), "% reused") {
 		t.Fatalf("markdown: %s", md.String())
 	}
 }

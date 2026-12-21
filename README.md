@@ -213,6 +213,18 @@ and counted rather than slowing requests. The first load test found a lower
 ceiling (about 5,000 records/s, 88 % dropped at 40,000 req/s), which is why
 usage batches are now inserted with one statement per table.
 
+## In front of qk
+
+Switchyard is now being shaped around [qk](https://github.com/dimaland1/qk):
+making an agent's requests reuse what qk has already read. The first step is
+measurement. [docs/qk.md](docs/qk.md) records a real OpenCode session through
+Switchyard and replays it against qk: cold, qk reads 287.7 s of prompts;
+with its saved reads on disk, 37.8 s; from a new working folder, 163.3 s,
+because the folder and the date sit early in OpenCode's instructions.
+
+`record_dir` saves requests as received; `cmd/qkreplay` and `scripts/qk/`
+replay them and report what qk read for each.
+
 ## Layout
 
 ```
@@ -220,6 +232,7 @@ cmd/switchyard     the gateway
 cmd/usage-consumer reads events, maintains daily aggregates
 cmd/mockllm        fake OpenAI-compatible backend for tests and load tests
 cmd/loadgen        load generator: throughput, latency, time to first chunk
+cmd/qkreplay       replays a recorded session, reports what qk read
 internal/config    YAML configuration, defaults, validation
 internal/openai    the parts of the OpenAI API the gateway reads or rewrites
 internal/sse       server-sent events reader that keeps raw bytes for relaying
@@ -233,12 +246,14 @@ internal/auth      API keys: configuration keys, database keys with a lookup cac
 internal/limits    per-key token bucket and daily token quota
 internal/store     PostgreSQL: keys, usage records, embedded migrations
 internal/usage     batched usage writer
+internal/record    request recording (record_dir)
+internal/replay    replay and measurement of recorded sessions
 internal/events    event types, JetStream stream, outbox relay
 internal/consumer  idempotent event handling, retries, dead letters
 internal/telemetry OpenTelemetry setup
 internal/app       wiring, listeners, graceful shutdown
 deploy/            configuration for docker compose, Prometheus, Grafana
-scripts/           load test
+scripts/           load test; scripts/qk: record and replay sessions against qk
 docs/              measured results
 ```
 

@@ -47,11 +47,15 @@ type Result struct {
 	Messages     int
 	Tools        int
 	Status       int
-	PromptTokens int           // from the usage object of the response
-	FirstToken   time.Duration // to the first chunk with content, reasoning or a tool call
-	Total        time.Duration
-	QK           *QKRead // nil without a qk log, or if no line was found
-	Err          string
+	PromptTokens int // from the usage object of the response
+	// FirstToken is the time to the first chunk with content, reasoning or a
+	// tool call; 0 when none came. With max_tokens 1 that happens: qk holds
+	// back a token that may start a tool call or a stop sequence, and a single
+	// held-back token is never shown.
+	FirstToken time.Duration
+	Total      time.Duration
+	QK         *QKRead // nil without a qk log, or if no line was found
+	Err        string
 }
 
 // QKRead is what qk logged about one request.
@@ -289,7 +293,8 @@ type Summary struct {
 	Read         int // tokens qk actually read (with a log)
 	FromDisk     int
 	ReadSeconds  float64
-	FirstTokenS  float64 // sum of time to first token
+	FirstTokenS  float64 // sum of time to first token, over requests that had one
+	NoOutput     int     // requests where no content, reasoning or tool call came
 	TotalSeconds float64
 	WithLog      bool
 }
@@ -302,7 +307,11 @@ func Summarize(rs []Result) Summary {
 		if r.Err != "" || r.Status != http.StatusOK {
 			s.Failed++
 		}
-		s.FirstTokenS += r.FirstToken.Seconds()
+		if r.FirstToken > 0 {
+			s.FirstTokenS += r.FirstToken.Seconds()
+		} else if r.Err == "" {
+			s.NoOutput++
+		}
 		s.TotalSeconds += r.Total.Seconds()
 		if r.QK != nil {
 			s.WithLog = true
@@ -336,15 +345,22 @@ func Markdown(w io.Writer, label string, rs []Result) {
 			prompt, read, disk = strconv.Itoa(r.QK.Prompt), strconv.Itoa(r.QK.Read), strconv.Itoa(r.QK.FromDisk)
 			rs = fmt.Sprintf("%.1f", r.QK.ReadSeconds)
 		}
+		first := "-"
+		if r.FirstToken > 0 {
+			first = fmt.Sprintf("%.1f", r.FirstToken.Seconds())
+		}
 		status := strconv.Itoa(r.Status)
 		if r.Err != "" {
 			status += " " + truncate(r.Err, 60)
 		}
-		fmt.Fprintf(w, "| %s | %d | %d | %s | %s | %s | %s | %.1f | %.1f | %s |\n",
-			r.File, r.Messages, r.Tools, prompt, read, disk, rs, r.FirstToken.Seconds(), r.Total.Seconds(), status)
+		fmt.Fprintf(w, "| %s | %d | %d | %s | %s | %s | %s | %s | %.1f | %s |\n",
+			r.File, r.Messages, r.Tools, prompt, read, disk, rs, first, r.Total.Seconds(), status)
 	}
 	s := Summarize(rs)
 	fmt.Fprintln(w)
+	if s.NoOutput > 0 {
+		fmt.Fprintf(w, "%d request(s) produced no visible token (\"-\"), left out of the first-token sum.\n", s.NoOutput)
+	}
 	if s.WithLog {
 		fmt.Fprintf(w, "Totals: %d requests (%d failed), %d prompt tokens, %d read by qk (%.1f %% reused), %d resumed from disk, %.1f s reading, %.1f s to first tokens, %.1f s in all.\n\n",
 			s.Requests, s.Failed, s.Prompt, s.Read, 100*s.Reused(), s.FromDisk, s.ReadSeconds, s.FirstTokenS, s.TotalSeconds)
