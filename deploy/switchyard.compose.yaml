@@ -1,0 +1,23 @@
+# Configuration used by docker-compose.yml.
+listen: ":4000"
+admin_listen: ":4001"
+
+database:
+  url: ${SWITCHYARD_DATABASE_URL}
+  migrate_on_start: true
+
+cache:
+  enabled: true
+
+backends:
+  - name: mock-a
+    base_url: http://mock-a:9000/v1
+    max_concurrent: 8
+  - name: mock-b
+    base_url: http://mock-b:9000/v1
+
+models:
+  - name: chat
+    targets:
+      - {backend: mock-a, model: mock-model}
+      - {backend: mock-b, model: mock-model}

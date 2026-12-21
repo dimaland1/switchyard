@@ -16,7 +16,7 @@ phases and their completion criteria are in [ROADMAP.md](ROADMAP.md).
 |---|---|---|
 | 1 | Proxy to one backend: streaming, tool calls, timeouts, graceful shutdown, tests, CI | done |
 | 2 | Several backends: routing, health checks, fallback, concurrency limits, cache, metrics | done |
-| 3 | API keys, rate limits, quotas, usage in PostgreSQL | planned |
+| 3 | API keys, rate limits, quotas, usage in PostgreSQL, docker compose | done |
 | 4 | Usage events: outbox, NATS JetStream, idempotent consumer | planned |
 | 5 | OpenTelemetry traces, Grafana dashboard | planned |
 | 6 | Load test with measured numbers | planned |
@@ -55,6 +55,21 @@ phases and their completion criteria are in [ROADMAP.md](ROADMAP.md).
   requests by model, backend and status, latency and time-to-first-token
   histograms, tokens, fallbacks, upstream errors by kind, cache results,
   backend up and in-flight gauges.
+- API keys: `switchyard keys create|list|revoke`. Only a SHA-256 of each key
+  is stored. Lookups are cached for 30 s, so a revoked key stops working within
+  30 s. Without a database, keys can be declared in the config file (read from
+  environment variables).
+- Per-key rate limit (token bucket, requests per minute) and daily token
+  quota (UTC day), both answered with 429 and `Retry-After` in the OpenAI error
+  format (`rate_limit_exceeded`, `insufficient_quota`). The quota counter is
+  reloaded from PostgreSQL after a restart.
+- One usage record per proxied request in PostgreSQL (key, model, backend,
+  status, tokens, duration, time to first token, cached or not), written in
+  batches off the request path. If the database is slow the batch is retried;
+  if the queue fills up, records are dropped and counted rather than slowing
+  requests down.
+- SQL migrations embedded in the binary (`switchyard migrate`, or on start),
+  serialized with a PostgreSQL advisory lock.
 - `GET /v1/models`, `GET /healthz` (liveness), `GET /readyz` (at least one
   backend healthy).
 - One JSON log line per request: request id, model, backend, status, duration,
@@ -90,17 +105,31 @@ curl -N localhost:4000/v1/chat/completions \
 To put it in front of real engines, start from
 [`switchyard.example.yaml`](switchyard.example.yaml) (qk, llama.cpp, Ollama).
 
-With Docker:
+### The whole stack with docker compose
+
+Two fake backends, PostgreSQL and the gateway (configuration in
+[`deploy/switchyard.compose.yaml`](deploy/switchyard.compose.yaml)):
 
 ```sh
-docker build -t switchyard .
-docker run -p 4000:4000 -v $PWD/switchyard.yaml:/etc/switchyard/switchyard.yaml switchyard
+docker compose up -d --build
+KEY=$(docker compose exec -T switchyard /usr/local/bin/switchyard keys create \
+  -config /etc/switchyard/switchyard.yaml -name demo)
+curl localhost:4000/v1/chat/completions -H "Authorization: Bearer $KEY" \
+  -d '{"model":"chat","messages":[{"role":"user","content":"hi"}]}'
+docker compose exec postgres psql -U switchyard -c 'select * from usage_records'
+curl -s localhost:4001/metrics | grep ^switchyard_
+docker compose stop mock-a   # requests now go to mock-b
 ```
 
 ## Tests
 
 ```sh
 go test -race ./...
+
+# integration tests against PostgreSQL (each test creates its own database)
+docker compose up -d postgres
+SWITCHYARD_TEST_DATABASE_URL='postgres://switchyard:switchyard@localhost:5432/switchyard?sslmode=disable' \
+  go test -tags=integration -race ./...
 ```
 
 The tests start the gateway and `mockllm` in-process and cover: non-streaming
@@ -112,10 +141,17 @@ fallback on connection refused, 429, 5xx and first-byte timeout (streamed and
 not), no fallback on a 400 or once a stream has started, unhealthy backends
 skipped, overflow to the next backend when one is busy, queueing then 503 when
 all are busy, cache hits and bypasses, metric values, and a graceful shutdown
-that lets an in-flight stream finish.
+that lets an in-flight stream finish; missing, invalid and rate-limited keys,
+the daily quota, cached key lookups and revocation, the usage writer's
+batching, retries and drops.
 
-CI (GitHub Actions) runs gofmt, go vet, golangci-lint, the tests with the race
-detector, and builds the binaries and the Docker image.
+The integration tests run against a real PostgreSQL: concurrent migrations
+apply once, a key's lifecycle (accepted, usage row with the right token
+counts, revoked and refused), and a quota that survives a gateway restart.
+
+CI (GitHub Actions) runs gofmt, go vet, golangci-lint, the unit tests and the
+PostgreSQL integration tests with the race detector, and builds the binaries
+and the Docker image.
 
 ## Layout
 
@@ -131,7 +167,12 @@ internal/health    background probes
 internal/cache     LRU response cache with TTL
 internal/metrics   Prometheus collectors
 internal/server    HTTP handlers, middleware, fallback, relaying
+internal/auth      API keys: configuration keys, database keys with a lookup cache
+internal/limits    per-key token bucket and daily token quota
+internal/store     PostgreSQL: keys, usage records, embedded migrations
+internal/usage     batched usage writer
 internal/app       wiring, listeners, graceful shutdown
+deploy/            configuration for docker compose
 ```
 
 ## Authorship

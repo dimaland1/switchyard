@@ -1,0 +1,40 @@
+# The whole stack on one machine: two fake backends, PostgreSQL and the
+# gateway. `docker compose up --build`, then see the README.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: switchyard
+      POSTGRES_PASSWORD: switchyard
+      POSTGRES_DB: switchyard
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U switchyard"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  # Two fake OpenAI-compatible backends standing in for real engines.
+  mock-a:
+    build: .
+    entrypoint: ["/usr/local/bin/mockllm"]
+    command: ["-listen", ":9000", "-name", "mock-a", "-ttft", "50ms", "-token-delay", "10ms", "-tokens", "32"]
+  mock-b:
+    build: .
+    entrypoint: ["/usr/local/bin/mockllm"]
+    command: ["-listen", ":9000", "-name", "mock-b", "-ttft", "50ms", "-token-delay", "10ms", "-tokens", "32"]
+
+  switchyard:
+    build: .
+    command: ["serve", "-config", "/etc/switchyard/switchyard.yaml"]
+    environment:
+      SWITCHYARD_DATABASE_URL: postgres://switchyard:switchyard@postgres:5432/switchyard?sslmode=disable
+    volumes:
+      - ./deploy/switchyard.compose.yaml:/etc/switchyard/switchyard.yaml:ro
+    ports:
+      - "4000:4000"
+      - "4001:4001"
+    depends_on:
+      postgres: {condition: service_healthy}
+      mock-a: {condition: service_started}
+      mock-b: {condition: service_started}
