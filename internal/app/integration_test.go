@@ -234,3 +234,44 @@ func TestQuotaSurvivesRestart(t *testing.T) {
 		t.Fatalf("after restart, 24/20 used: %d", code)
 	}
 }
+
+// The batch insert sends each column as an array; nullable columns (no key,
+// no first-token time) must come back as NULL.
+func TestUsageBatchWithNulls(t *testing.T) {
+	dbURL := freshDatabase(t)
+	ctx := context.Background()
+	st, err := store.Open(ctx, dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var recs []store.UsageRecord
+	for i := 0; i < 3; i++ {
+		r := store.UsageRecord{RequestID: fmt.Sprint("r", i), Model: "m", Backend: "b", Status: 200,
+			PromptTokens: i, CompletionTokens: 2 * i, Duration: time.Duration(i) * time.Millisecond, Time: time.Now().UTC()}
+		_, _ = rand.Read(r.EventID[:])
+		if i == 1 {
+			r.TTFT = 5 * time.Millisecond
+		}
+		recs = append(recs, r)
+	}
+	if err := st.InsertUsage(ctx, recs); err != nil {
+		t.Fatal(err)
+	}
+	// Retrying the same batch inserts nothing new.
+	if err := st.InsertUsage(ctx, recs); err != nil {
+		t.Fatal(err)
+	}
+	var n, nullKeys, ttfts, tokens int
+	err = st.Pool().QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE key_id IS NULL),
+		count(ttft_ms), sum(prompt_tokens + completion_tokens) FROM usage_records`).Scan(&n, &nullKeys, &ttfts, &tokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 || nullKeys != 3 || ttfts != 1 || tokens != 9 {
+		t.Fatalf("rows %d, null keys %d, ttft values %d, tokens %d", n, nullKeys, ttfts, tokens)
+	}
+}

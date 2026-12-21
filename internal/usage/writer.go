@@ -4,6 +4,7 @@ package usage
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,17 +26,19 @@ type Writer struct {
 	ch       chan store.UsageRecord
 	batch    int
 	interval time.Duration
+	workers  int
 
 	dropped     atomic.Int64
 	written     atomic.Int64
 	flushErrors atomic.Int64
 }
 
-// NewWriter returns a writer; call Run to start it.
-func NewWriter(sink Sink, log *slog.Logger, queueSize, batchSize int, interval time.Duration) *Writer {
+// NewWriter returns a writer with the given number of flush loops, each
+// writing its own batches; call Run to start it.
+func NewWriter(sink Sink, log *slog.Logger, queueSize, batchSize, workers int, interval time.Duration) *Writer {
 	return &Writer{
 		sink: sink, log: log, ch: make(chan store.UsageRecord, queueSize),
-		batch: batchSize, interval: interval,
+		batch: batchSize, interval: interval, workers: max(1, workers),
 	}
 }
 
@@ -56,9 +59,22 @@ func (w *Writer) Dropped() int64     { return w.dropped.Load() }
 func (w *Writer) Written() int64     { return w.written.Load() }
 func (w *Writer) FlushErrors() int64 { return w.flushErrors.Load() }
 
-// Run flushes until ctx is cancelled, then drains the queue and flushes what
-// is left, giving up after drainTimeout.
+// Run starts the flush loops and returns when they have all stopped: when
+// ctx is cancelled, each drains the queue and flushes what is left, giving
+// up after drainTimeout.
 func (w *Writer) Run(ctx context.Context, drainTimeout time.Duration) {
+	var wg sync.WaitGroup
+	for i := 0; i < w.workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.loop(ctx, drainTimeout)
+		}()
+	}
+	wg.Wait()
+}
+
+func (w *Writer) loop(ctx context.Context, drainTimeout time.Duration) {
 	t := time.NewTicker(w.interval)
 	defer t.Stop()
 	buf := make([]store.UsageRecord, 0, w.batch)

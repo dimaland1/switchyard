@@ -2,6 +2,7 @@ package events
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync/atomic"
 	"time"
@@ -113,16 +114,35 @@ func (r *Relay) publishBatch(ctx context.Context) (int, error) {
 		if err != nil {
 			return err
 		}
-		var done []int64
+		// Publish the whole batch asynchronously, then wait for every ack:
+		// one round trip per batch instead of one per event. Only rows
+		// JetStream acknowledged are marked; the others are retried later.
+		// Aggregation is order-independent, so a gap is harmless.
+		futures := make([]jetstream.PubAckFuture, len(batch))
 		var pubErr error
-		for _, o := range batch {
-			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_, pubErr = r.js.Publish(pctx, o.subject, o.payload, jetstream.WithMsgID(o.eventID))
-			cancel()
+		for i, o := range batch {
+			futures[i], pubErr = r.js.PublishAsync(o.subject, o.payload, jetstream.WithMsgID(o.eventID))
 			if pubErr != nil {
+				futures = futures[:i]
 				break
 			}
-			done = append(done, o.id)
+		}
+		var done []int64
+		timeout := time.After(10 * time.Second)
+	wait:
+		for i, f := range futures {
+			select {
+			case <-f.Ok():
+				done = append(done, batch[i].id)
+			case err := <-f.Err():
+				pubErr = err
+			case <-timeout:
+				pubErr = errors.New("timed out waiting for JetStream acks")
+				break wait
+			case <-ctx.Done():
+				pubErr = ctx.Err()
+				break wait
+			}
 		}
 		if len(done) > 0 {
 			if _, err := tx.Exec(ctx, `UPDATE outbox SET published_at = now() WHERE id = ANY($1)`, done); err != nil {

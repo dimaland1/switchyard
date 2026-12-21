@@ -88,7 +88,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 		}
 		opts.Auth = auth.NewDB(st, cfg.Auth.CacheTTL)
 		opts.Quota = limits.NewQuota(st)
-		a.usage = usage.NewWriter(st, log, cfg.Usage.QueueSize, cfg.Usage.BatchSize, cfg.Usage.FlushInterval)
+		a.usage = usage.NewWriter(st, log, cfg.Usage.QueueSize, cfg.Usage.BatchSize, cfg.Usage.Writers, cfg.Usage.FlushInterval)
 		opts.Usage = a.usage
 		a.metrics.RegisterUsageWriter(a.usage)
 	case len(cfg.Auth.Keys) > 0:

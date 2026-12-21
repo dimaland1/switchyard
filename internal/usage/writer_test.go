@@ -43,7 +43,7 @@ var quiet = slog.New(slog.NewJSONHandler(io.Discard, nil))
 
 func TestBatchesAndDrainOnShutdown(t *testing.T) {
 	sink := &fakeSink{}
-	w := NewWriter(sink, quiet, 100, 10, time.Hour) // the ticker never fires
+	w := NewWriter(sink, quiet, 100, 10, 1, time.Hour) // the ticker never fires
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { w.Run(ctx, time.Second); close(done) }()
@@ -67,7 +67,7 @@ func TestBatchesAndDrainOnShutdown(t *testing.T) {
 
 func TestRetriesFailedFlush(t *testing.T) {
 	sink := &fakeSink{failures: 2}
-	w := NewWriter(sink, quiet, 100, 1, time.Hour)
+	w := NewWriter(sink, quiet, 100, 1, 1, time.Hour)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go w.Run(ctx, time.Second)
@@ -82,10 +82,26 @@ func TestRetriesFailedFlush(t *testing.T) {
 }
 
 func TestDropsWhenFull(t *testing.T) {
-	w := NewWriter(&fakeSink{}, quiet, 2, 10, time.Hour) // not running
+	w := NewWriter(&fakeSink{}, quiet, 2, 10, 1, time.Hour) // not running
 	w.Submit(store.UsageRecord{})
 	w.Submit(store.UsageRecord{})
 	if w.Submit(store.UsageRecord{}) || w.Dropped() != 1 {
 		t.Fatal("a full queue must drop, not block")
+	}
+}
+
+func TestSeveralWorkersWriteEverything(t *testing.T) {
+	sink := &fakeSink{}
+	w := NewWriter(sink, quiet, 10_000, 50, 4, 10*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.Run(ctx, time.Second); close(done) }()
+	for i := 0; i < 5000; i++ {
+		w.Submit(store.UsageRecord{})
+	}
+	cancel()
+	<-done
+	if sink.total() != 5000 || w.Dropped() != 0 {
+		t.Fatalf("written %d, dropped %d", sink.total(), w.Dropped())
 	}
 }

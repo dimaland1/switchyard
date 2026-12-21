@@ -71,6 +71,7 @@ type StaticKey struct {
 type Usage struct {
 	QueueSize     int           `yaml:"queue_size"`
 	BatchSize     int           `yaml:"batch_size"`
+	Writers       int           `yaml:"writers"`
 	FlushInterval time.Duration `yaml:"flush_interval"`
 }
 
@@ -207,7 +208,10 @@ func (c *Config) applyDefaults() {
 		c.Usage.QueueSize = 10_000
 	}
 	if c.Usage.BatchSize == 0 {
-		c.Usage.BatchSize = 200
+		c.Usage.BatchSize = 500
+	}
+	if c.Usage.Writers == 0 {
+		c.Usage.Writers = 2
 	}
 	if c.Usage.FlushInterval == 0 {
 		c.Usage.FlushInterval = time.Second
@@ -216,7 +220,7 @@ func (c *Config) applyDefaults() {
 		c.Events.RelayInterval = 500 * time.Millisecond
 	}
 	if c.Events.BatchSize == 0 {
-		c.Events.BatchSize = 100
+		c.Events.BatchSize = 500
 	}
 	if c.Tracing.ServiceName == "" {
 		c.Tracing.ServiceName = "switchyard"

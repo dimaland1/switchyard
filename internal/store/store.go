@@ -202,31 +202,63 @@ func (s *Store) InsertUsage(ctx context.Context, recs []UsageRecord) error {
 	})
 }
 
+// insertUsageTx writes a whole batch with one statement per table: each
+// column travels as an array and unnest turns the arrays back into rows.
+// One round trip per table instead of one per record.
 func (s *Store) insertUsageTx(ctx context.Context, tx pgx.Tx, recs []UsageRecord) error {
-	b := &pgx.Batch{}
-	for _, r := range recs {
-		var ttft *int64
+	n := len(recs)
+	var (
+		ids        = make([][16]byte, n)
+		requestIDs = make([]string, n)
+		keyIDs     = make([]*int64, n)
+		models     = make([]string, n)
+		backends   = make([]string, n)
+		statuses   = make([]int32, n)
+		streams    = make([]bool, n)
+		cached     = make([]bool, n)
+		reported   = make([]bool, n)
+		prompts    = make([]int32, n)
+		completes  = make([]int32, n)
+		durations  = make([]int64, n)
+		ttfts      = make([]*int64, n)
+		times      = make([]time.Time, n)
+	)
+	for i, r := range recs {
+		ids[i], requestIDs[i], keyIDs[i] = r.EventID, r.RequestID, r.KeyID
+		models[i], backends[i], statuses[i] = r.Model, r.Backend, int32(r.Status)
+		streams[i], cached[i], reported[i] = r.Stream, r.Cached, r.UsageReported
+		prompts[i], completes[i] = int32(r.PromptTokens), int32(r.CompletionTokens)
+		durations[i], times[i] = r.Duration.Milliseconds(), r.Time
 		if r.TTFT > 0 {
 			v := r.TTFT.Milliseconds()
-			ttft = &v
-		}
-		b.Queue(`
-			INSERT INTO usage_records (event_id, request_id, key_id, model, backend, status, stream, cached,
-				usage_reported, prompt_tokens, completion_tokens, duration_ms, ttft_ms, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-			ON CONFLICT (event_id) DO NOTHING`,
-			r.EventID, r.RequestID, r.KeyID, r.Model, r.Backend, r.Status, r.Stream, r.Cached,
-			r.UsageReported, r.PromptTokens, r.CompletionTokens, r.Duration.Milliseconds(), ttft, r.Time)
-		if s.outbox {
-			payload, err := json.Marshal(usageEvent(r))
-			if err != nil {
-				return err
-			}
-			b.Queue(`INSERT INTO outbox (event_id, subject, payload) VALUES ($1, $2, $3)
-				ON CONFLICT (event_id) DO NOTHING`, r.EventID, events.SubjectUsage, payload)
+			ttfts[i] = &v
 		}
 	}
-	return tx.SendBatch(ctx, b).Close()
+	_, err := tx.Exec(ctx, `
+		INSERT INTO usage_records (event_id, request_id, key_id, model, backend, status, stream, cached,
+			usage_reported, prompt_tokens, completion_tokens, duration_ms, ttft_ms, created_at)
+		SELECT * FROM unnest($1::uuid[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::int[],
+			$7::bool[], $8::bool[], $9::bool[], $10::int[], $11::int[], $12::int[], $13::int[], $14::timestamptz[])
+		ON CONFLICT (event_id) DO NOTHING`,
+		ids, requestIDs, keyIDs, models, backends, statuses, streams, cached, reported,
+		prompts, completes, durations, ttfts, times)
+	if err != nil || !s.outbox {
+		return err
+	}
+	subjects := make([]string, n)
+	payloads := make([]string, n)
+	for i, r := range recs {
+		b, err := json.Marshal(usageEvent(r))
+		if err != nil {
+			return err
+		}
+		subjects[i], payloads[i] = events.SubjectUsage, string(b)
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO outbox (event_id, subject, payload)
+		SELECT e, s, p::jsonb FROM unnest($1::uuid[], $2::text[], $3::text[]) AS t(e, s, p)
+		ON CONFLICT (event_id) DO NOTHING`, ids, subjects, payloads)
+	return err
 }
 
 func usageEvent(r UsageRecord) events.Usage {
