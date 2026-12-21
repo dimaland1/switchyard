@@ -23,6 +23,7 @@ import (
 	"github.com/dimaland1/switchyard/internal/health"
 	"github.com/dimaland1/switchyard/internal/limits"
 	"github.com/dimaland1/switchyard/internal/metrics"
+	"github.com/dimaland1/switchyard/internal/record"
 	"github.com/dimaland1/switchyard/internal/router"
 	"github.com/dimaland1/switchyard/internal/server"
 	"github.com/dimaland1/switchyard/internal/store"
@@ -101,6 +102,14 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 		log.Warn("no database and no auth.keys: the gateway accepts requests without an API key")
 	}
 
+	if cfg.RecordDir != "" {
+		rec, err := record.New(cfg.RecordDir)
+		if err != nil {
+			return nil, fmt.Errorf("record_dir: %w", err)
+		}
+		opts.Record = rec
+		log.Warn("recording every chat request", "dir", cfg.RecordDir)
+	}
 	if cfg.Cache.Enabled {
 		opts.Cache = cache.New(cfg.Cache.MaxEntries, cfg.Cache.MaxEntryBytes, cfg.Cache.TTL)
 	}

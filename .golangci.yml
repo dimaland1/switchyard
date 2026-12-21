@@ -17,6 +17,10 @@ linters:
         - (io.Closer).Close
         - (io.ReadCloser).Close
         - (net.Listener).Close
+        # Report and table output: a failed write to stdout has no useful recovery.
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
   exclusions:
     rules:
       # Test helpers close response bodies through t.Cleanup.
