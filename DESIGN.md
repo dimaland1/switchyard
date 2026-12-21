@@ -73,11 +73,13 @@ A gateway gives one place for:
    which is worse.
 5. **Cache.** Only for non-streaming requests with `temperature: 0` (or a request
    that sets `X-Switchyard-Cache: force`). Key: SHA-256 of the model and the
-   canonical request body. In-memory LRU with a TTL. Response header
-   `X-Switchyard-Cache: hit|miss|bypass`.
+   canonical request body. In-memory LRU with a TTL. `Cache-Control: no-cache`
+   skips it. Response header `X-Switchyard-Cache: hit|miss|bypass`.
 6. **Routing.** The public model name maps to an ordered list of targets
-   (backend + upstream model name). Unhealthy backends are skipped; if all are
-   unhealthy, the first is tried anyway (better a probable error than a certain one).
+   (backend + upstream model name). Unhealthy backends move to the end of the
+   list: they are tried only after every healthy one has failed, since a backend
+   marked down may have recovered since the last probe (better a probable error
+   than a certain one).
 7. **Proxying.** The body is decoded as `map[string]json.RawMessage`, only `model`
    (and `stream_options` for streaming) are rewritten, and the rest goes upstream
    untouched. Tools, `tool_choice`, `response_format` and any vendor field pass
@@ -242,7 +244,8 @@ the heavier one is the point.
 On SIGINT/SIGTERM: stop accepting connections, let in-flight requests (streams
 included) finish within `shutdown_timeout`, then drain the usage writer, stop the
 outbox relay, close NATS and the database pool. Kubernetes and Docker both send
-SIGTERM and wait before SIGKILL; this is what makes rolling deploys lossless.
+SIGTERM and wait before SIGKILL; this is what lets a rolling deploy finish the
+requests in flight instead of cutting them.
 
 ## 11. Testing
 
