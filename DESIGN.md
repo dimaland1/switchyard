@@ -153,11 +153,22 @@ golang-migrate would work too; a 60-line migrator is easier to read and has no
 surprises.
 
 Usage records are not written on the request path. The handler pushes a record
-into a bounded channel; a writer goroutine inserts them in batches (every 200
-records or every second). If the channel is full the record is dropped and the
-`switchyard_usage_dropped_total` counter goes up: losing accounting under
-extreme load is preferable to blocking user requests. The trade-off is explicit
-and measurable.
+into a bounded channel (10,000 by default); two writer goroutines take batches
+of up to 500 records (or whatever arrived within a second) and insert each
+batch with one statement per table: every column travels as an array and
+`unnest` turns the arrays back into rows. A failed batch is retried with
+backoff; `ON CONFLICT (event_id) DO NOTHING` makes the retry safe. If the
+channel is full the record is dropped and `switchyard_usage_dropped_total` goes
+up: losing accounting under extreme load is preferable to blocking user
+requests.
+
+That ceiling was measured, not assumed (see
+[docs/benchmarks.md](docs/benchmarks.md)). The first version inserted one row
+per record and topped out near 5,000 records/s: at 40,000 req/s it dropped 88 %
+of records. The array insert raised it to about 12,000 records/s with the
+default settings on the test machine. Real LLM traffic is orders of magnitude
+below either figure; at 169 req/s nothing was dropped. `usage.writers` and
+`usage.batch_size` raise the ceiling further at the cost of more database load.
 
 Without a database URL, Switchyard runs in "static" mode: API keys come from the
 config file, and usage only goes to logs and metrics. This keeps the quick start
@@ -172,7 +183,8 @@ doing both from the handler can leave one without the other (crash between the
 two, NATS down). Instead the usage writer inserts the usage record *and* an
 `outbox` row in the same transaction. A relay goroutine reads unpublished outbox
 rows (`FOR UPDATE SKIP LOCKED`, so several gateway instances can share the work),
-publishes them, and marks them published. If NATS is down, rows wait; nothing is
+publishes the batch asynchronously, waits for JetStream's acks, and marks the
+acknowledged rows published. If NATS is down, rows wait; nothing is
 lost, and the outbox backlog is a metric.
 
 **Delivery is at least once.** The relay can publish a row and crash before
