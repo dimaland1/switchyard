@@ -173,13 +173,22 @@ that lets an in-flight stream finish; missing, invalid and rate-limited keys,
 the daily quota, cached key lookups and revocation, the usage writer's
 batching, retries and drops.
 
-The integration tests run against a real PostgreSQL: concurrent migrations
-apply once, a key's lifecycle (accepted, usage row with the right token
-counts, revoked and refused), and a quota that survives a gateway restart.
+A tracing test checks that a request that falls back produces one server span
+joined to the caller's trace and two attempt spans (the first marked as an
+error), and that the backend receives a `traceparent` under the right span.
+
+The integration tests run against a real PostgreSQL and NATS: concurrent
+migrations apply once; a key's lifecycle (accepted, usage row with the right
+token counts, revoked and refused); a quota that survives a gateway restart;
+a usage batch with NULL columns, retried without duplicates; events from the
+gateway to the daily aggregates; a duplicate delivery counted once (both
+JetStream deduplication and the consumer's own check); a message that does not
+decode sent to the dead-letter subject; and events kept in the outbox while
+NATS is unreachable, then delivered.
 
 CI (GitHub Actions) runs gofmt, go vet, golangci-lint, the unit tests and the
-PostgreSQL and NATS integration tests with the race detector, and builds the binaries
-and the Docker image.
+PostgreSQL and NATS integration tests with the race detector, and builds the
+binaries and the Docker image.
 
 ## Measured numbers
 
