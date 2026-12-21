@@ -3,6 +3,11 @@
 Each phase ends with something that runs and tests that pass. The "done when"
 lines are checked before moving on.
 
+Phases 1 to 6 were completed on 2026-12-21. Two plans changed on the way:
+phase 2 gained per-backend concurrency limits (qk serves one request at a
+time), and phase 6 found a bottleneck in the usage writer, fixed with batch
+inserts (see docs/benchmarks.md).
+
 ## Phase 1: a working gateway with one backend
 
 - `POST /v1/chat/completions`, non-streaming and streaming (SSE), body passed
@@ -63,9 +68,13 @@ backend attempt spans, and the dashboard shows traffic.
 - `loadgen`; measured gateway overhead against `mockllm` written into the README
   with the exact command and machine.
 
-## Later
+## Next
 
-- Terraform for a small cloud deployment (one VM or a container service, managed
-  PostgreSQL).
-- Shared rate-limit store for several gateway instances.
-- Weighted / latency-aware routing.
+- Run it in front of qk and a llama.cpp server on the same machine and record
+  real numbers (time to first token, fallback when qk is busy).
+- Terraform for a small cloud deployment (one VM or a container service,
+  managed PostgreSQL).
+- Shared rate-limit and quota state for several gateway instances.
+- Latency-aware routing (prefer the backend with the lowest recent time to
+  first token).
+- Faster usage accounting if ever needed: COPY into a staging table.
