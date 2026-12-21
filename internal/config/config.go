@@ -21,6 +21,10 @@ type Config struct {
 	// AdminListen, when set, serves /metrics and health endpoints on a
 	// separate address instead of the main one.
 	AdminListen string `yaml:"admin_listen"`
+	// RecordDir, when set, saves every chat completion request as received,
+	// one JSON file each, for replay with cmd/qkreplay. Recordings contain
+	// prompts and file contents: local measurement only.
+	RecordDir string `yaml:"record_dir"`
 
 	HealthCheck HealthCheck `yaml:"health_check"`
 	Cache       Cache       `yaml:"cache"`

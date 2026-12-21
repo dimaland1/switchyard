@@ -23,6 +23,7 @@ import (
 	"github.com/dimaland1/switchyard/internal/limits"
 	"github.com/dimaland1/switchyard/internal/metrics"
 	"github.com/dimaland1/switchyard/internal/openai"
+	"github.com/dimaland1/switchyard/internal/record"
 	"github.com/dimaland1/switchyard/internal/router"
 	"github.com/dimaland1/switchyard/internal/sse"
 	"github.com/dimaland1/switchyard/internal/telemetry"
@@ -39,19 +40,21 @@ type Options struct {
 	Auth    auth.Authenticator // nil: no authentication
 	Quota   *limits.Quota      // created if nil
 	Usage   *usage.Writer      // nil: usage only goes to logs and metrics
+	Record  *record.Recorder   // nil: requests are not recorded
 }
 
 // Server serves the OpenAI-compatible API.
 type Server struct {
-	cfg     *config.Config
-	router  *router.Router
-	log     *slog.Logger
-	metrics *metrics.Metrics
-	cache   *cache.Cache
-	auth    auth.Authenticator
-	limiter *limits.RateLimiter
-	quota   *limits.Quota
-	usage   *usage.Writer
+	cfg      *config.Config
+	router   *router.Router
+	log      *slog.Logger
+	metrics  *metrics.Metrics
+	cache    *cache.Cache
+	auth     auth.Authenticator
+	limiter  *limits.RateLimiter
+	quota    *limits.Quota
+	usage    *usage.Writer
+	recorder *record.Recorder
 }
 
 // New builds a server.
@@ -65,6 +68,7 @@ func New(cfg *config.Config, rt *router.Router, log *slog.Logger, opts Options) 
 	return &Server{
 		cfg: cfg, router: rt, log: log, metrics: opts.Metrics, cache: opts.Cache,
 		auth: opts.Auth, limiter: limits.NewRateLimiter(), quota: opts.Quota, usage: opts.Usage,
+		recorder: opts.Record,
 	}
 }
 
@@ -133,6 +137,13 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info.Model, info.Stream = req.Model, req.Stream
+	if s.recorder != nil {
+		if name, err := s.recorder.Save(info.ID, body); err != nil {
+			s.log.Warn("request not recorded", "request_id", info.ID, "error", err)
+		} else {
+			s.log.Debug("request recorded", "request_id", info.ID, "file", name)
+		}
+	}
 
 	plan, ok := s.router.Plan(req.Model)
 	if !ok {
