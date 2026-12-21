@@ -126,7 +126,24 @@ Two signals, combined:
 
 State is exported as the `switchyard_backend_up` gauge.
 
-## 6. Storage
+## 6. Concurrency limits per backend
+
+Local engines often serve one request at a time (qk does; llama.cpp has a fixed
+number of slots). Sending them more only builds a queue inside the engine,
+where the gateway can neither see it nor route around it. So each backend can
+declare `max_concurrent`, enforced with a semaphore in the gateway:
+
+1. targets are tried in plan order, skipping those with no free slot, so an
+   overflow request goes to the next backend of its model (qk busy, llama.cpp
+   takes it);
+2. if every target was busy (or the free ones failed), the request waits for a
+   slot on the first busy target, up to `queue_timeout`;
+3. after that it gets HTTP 503 `backend_busy` with `Retry-After`.
+
+A slot is held for the whole response, streams included. The in-flight count
+per backend is exported as `switchyard_backend_in_flight`.
+
+## 7. Storage
 
 PostgreSQL holds API keys, usage records, the outbox and the daily aggregates.
 Migrations are plain SQL files embedded in the binary and applied in order by a
@@ -146,7 +163,7 @@ Without a database URL, Switchyard runs in "static" mode: API keys come from the
 config file, and usage only goes to logs and metrics. This keeps the quick start
 to one binary and one backend.
 
-## 7. Events: outbox and idempotent consumer
+## 8. Events: outbox and idempotent consumer
 
 Usage and audit events go to NATS JetStream, consumed by `usage-consumer`.
 
@@ -179,7 +196,7 @@ heavier deployment; the consumer code would look the same (consume, apply
 idempotently, commit). Choosing the lighter tool and knowing what would justify
 the heavier one is the point.
 
-## 8. Observability
+## 9. Observability
 
 - **Logs**: `log/slog` JSON, one line per request with request id, key name,
   model, backend, status, duration, time to first token, tokens.
@@ -194,14 +211,14 @@ the heavier one is the point.
 - **Dashboard**: a Grafana dashboard JSON, provisioned automatically in the
   compose stack.
 
-## 9. Shutdown
+## 10. Shutdown
 
 On SIGINT/SIGTERM: stop accepting connections, let in-flight requests (streams
 included) finish within `shutdown_timeout`, then drain the usage writer, stop the
 outbox relay, close NATS and the database pool. Kubernetes and Docker both send
 SIGTERM and wait before SIGKILL; this is what makes rolling deploys lossless.
 
-## 10. Testing
+## 11. Testing
 
 - **Unit tests**: request rewriting, SSE parsing, router order and fallback rules,
   token bucket, cache, quota arithmetic.
@@ -214,7 +231,7 @@ SIGTERM and wait before SIGKILL; this is what makes rolling deploys lossless.
 - **Load test**: `loadgen` against the gateway in front of `mockllm` with a fixed
   simulated latency. This measures the overhead the gateway adds, not model speed.
 
-## 11. What is deliberately left out
+## 12. What is deliberately left out
 
 - **Multi-instance quotas.** Rate-limit buckets and quota counters are per
   process. Running several gateways would need a shared store (Redis, or the

@@ -3,20 +3,16 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
-	"net/http"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
-	"github.com/dimaland1/switchyard/internal/backend"
+	"github.com/dimaland1/switchyard/internal/app"
 	"github.com/dimaland1/switchyard/internal/config"
-	"github.com/dimaland1/switchyard/internal/router"
-	"github.com/dimaland1/switchyard/internal/server"
 )
 
 const usage = `usage: switchyard <command> [flags]
@@ -65,47 +61,23 @@ func serve(args []string) error {
 		return err
 	}
 	log := newLogger(cfg.LogLevel)
-
-	backends := map[string]*backend.Backend{}
-	for _, b := range cfg.Backends {
-		backends[b.Name] = backend.New(b)
+	a, err := app.New(cfg, log)
+	if err != nil {
+		return err
 	}
-	srv := server.New(cfg, router.New(cfg, backends), log)
 
-	httpSrv := &http.Server{
-		Addr:              cfg.Listen,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		// No WriteTimeout: streamed completions can legitimately last minutes.
-		// Each backend call is bounded by its own request_timeout instead.
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return err
+	}
+	var adminLn net.Listener
+	if cfg.AdminListen != "" {
+		if adminLn, err = net.Listen("tcp", cfg.AdminListen); err != nil {
+			return err
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
-	errc := make(chan error, 1)
-	go func() {
-		log.Info("listening", "addr", cfg.Listen, "backends", len(cfg.Backends), "models", len(cfg.Models))
-		errc <- httpSrv.ListenAndServe()
-	}()
-
-	select {
-	case err := <-errc:
-		return err
-	case <-ctx.Done():
-	}
-	log.Info("shutting down", "timeout", cfg.ShutdownTimeout.String())
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-	defer cancel()
-	// Shutdown stops accepting connections and waits for in-flight requests,
-	// streams included, to finish.
-	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("shutdown: %w", err)
-	}
-	if err := <-errc; err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	log.Info("stopped")
-	return nil
+	return a.Run(ctx, ln, adminLn)
 }

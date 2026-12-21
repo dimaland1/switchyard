@@ -17,9 +17,31 @@ type Config struct {
 	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
 	MaxBodyBytes    int64         `yaml:"max_body_bytes"`
 	LogLevel        string        `yaml:"log_level"`
+	// AdminListen, when set, serves /metrics and health endpoints on a
+	// separate address instead of the main one.
+	AdminListen string `yaml:"admin_listen"`
+
+	HealthCheck HealthCheck `yaml:"health_check"`
+	Cache       Cache       `yaml:"cache"`
 
 	Backends []Backend `yaml:"backends"`
 	Models   []Model   `yaml:"models"`
+}
+
+// HealthCheck configures active probing of backends.
+type HealthCheck struct {
+	Disabled           bool          `yaml:"disabled"`
+	Interval           time.Duration `yaml:"interval"`
+	Timeout            time.Duration `yaml:"timeout"`
+	UnhealthyThreshold int           `yaml:"unhealthy_threshold"`
+}
+
+// Cache configures the response cache for deterministic requests.
+type Cache struct {
+	Enabled       bool          `yaml:"enabled"`
+	MaxEntries    int           `yaml:"max_entries"`
+	MaxEntryBytes int           `yaml:"max_entry_bytes"`
+	TTL           time.Duration `yaml:"ttl"`
 }
 
 // Backend is one OpenAI-compatible inference server.
@@ -38,6 +60,13 @@ type Backend struct {
 	// StreamUsage asks the backend for a final usage chunk on streams
 	// (stream_options.include_usage). Defaults to true.
 	StreamUsage *bool `yaml:"stream_usage"`
+
+	// MaxConcurrent caps simultaneous requests to this backend (0: no cap).
+	// A local engine that serves one request at a time should set 1.
+	MaxConcurrent int `yaml:"max_concurrent"`
+	// QueueTimeout is how long a request may wait for a free slot when every
+	// target of its model is busy.
+	QueueTimeout time.Duration `yaml:"queue_timeout"`
 }
 
 // Model maps a public model name to an ordered list of targets.
@@ -94,6 +123,24 @@ func (c *Config) applyDefaults() {
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
 	}
+	if c.HealthCheck.Interval == 0 {
+		c.HealthCheck.Interval = 10 * time.Second
+	}
+	if c.HealthCheck.Timeout == 0 {
+		c.HealthCheck.Timeout = 2 * time.Second
+	}
+	if c.HealthCheck.UnhealthyThreshold == 0 {
+		c.HealthCheck.UnhealthyThreshold = 3
+	}
+	if c.Cache.MaxEntries == 0 {
+		c.Cache.MaxEntries = 1000
+	}
+	if c.Cache.MaxEntryBytes == 0 {
+		c.Cache.MaxEntryBytes = 1 << 20
+	}
+	if c.Cache.TTL == 0 {
+		c.Cache.TTL = 5 * time.Minute
+	}
 	for i := range c.Backends {
 		b := &c.Backends[i]
 		if b.ConnectTimeout == 0 {
@@ -108,6 +155,9 @@ func (c *Config) applyDefaults() {
 		}
 		if b.RequestTimeout == 0 {
 			b.RequestTimeout = 10 * time.Minute
+		}
+		if b.QueueTimeout == 0 {
+			b.QueueTimeout = 30 * time.Second
 		}
 	}
 }

@@ -15,8 +15,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
 	"github.com/dimaland1/switchyard/internal/backend"
+	"github.com/dimaland1/switchyard/internal/cache"
 	"github.com/dimaland1/switchyard/internal/config"
+	"github.com/dimaland1/switchyard/internal/metrics"
 	"github.com/dimaland1/switchyard/internal/mockllm"
 	"github.com/dimaland1/switchyard/internal/router"
 )
@@ -29,19 +33,30 @@ func startMock(t *testing.T, opts mockllm.Options) (*mockllm.Server, string) {
 	return m, ts.URL + "/v1"
 }
 
-// startGateway builds a gateway from YAML and returns its base URL.
+// startGateway builds a gateway from YAML and returns its base URL. The
+// test gateway also serves /metrics.
 func startGateway(t *testing.T, yaml string) string {
 	t.Helper()
 	cfg, err := config.Parse([]byte(yaml))
 	if err != nil {
 		t.Fatal(err)
 	}
-	backends := map[string]*backend.Backend{}
+	byName := map[string]*backend.Backend{}
+	var all []*backend.Backend
 	for _, b := range cfg.Backends {
-		backends[b.Name] = backend.New(b)
+		byName[b.Name] = backend.New(b, cfg.HealthCheck.UnhealthyThreshold)
+		all = append(all, byName[b.Name])
+	}
+	m := metrics.New(all)
+	opts := Options{Metrics: m}
+	if cfg.Cache.Enabled {
+		opts.Cache = cache.New(cfg.Cache.MaxEntries, cfg.Cache.MaxEntryBytes, cfg.Cache.TTL)
 	}
 	log := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	ts := httptest.NewServer(New(cfg, router.New(cfg, backends), log).Handler())
+	mux := http.NewServeMux()
+	mux.Handle("/", New(cfg, router.New(cfg, byName), log, opts).Handler())
+	mux.Handle("/metrics", promhttp.HandlerFor(m.Registry, promhttp.HandlerOpts{}))
+	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 	return ts.URL
 }

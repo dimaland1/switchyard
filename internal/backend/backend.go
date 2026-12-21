@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dimaland1/switchyard/internal/config"
@@ -22,16 +23,27 @@ import (
 // than the backend's idle timeout.
 var ErrIdleTimeout = errors.New("upstream idle timeout")
 
-// Backend is a client for one upstream server.
+// ErrBusy is returned when no concurrency slot freed up in time.
+var ErrBusy = errors.New("backend busy")
+
+// Backend is a client for one upstream server. It also carries the backend's
+// health state and its concurrency slots.
 type Backend struct {
 	cfg    config.Backend
 	base   string
 	apiKey string
 	client *http.Client
+
+	sem       chan struct{} // nil when concurrency is not capped
+	inFlight  atomic.Int64
+	down      atomic.Bool
+	fails     atomic.Int32
+	threshold int32
 }
 
-// New builds a backend client from its configuration.
-func New(cfg config.Backend) *Backend {
+// New builds a backend client from its configuration. unhealthyThreshold is
+// the number of consecutive failures after which the backend is marked down.
+func New(cfg config.Backend, unhealthyThreshold int) *Backend {
 	dialer := &net.Dialer{Timeout: cfg.ConnectTimeout, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
@@ -51,7 +63,78 @@ func New(cfg config.Backend) *Backend {
 	if cfg.APIKeyEnv != "" {
 		b.apiKey = os.Getenv(cfg.APIKeyEnv)
 	}
+	if cfg.MaxConcurrent > 0 {
+		b.sem = make(chan struct{}, cfg.MaxConcurrent)
+	}
+	if unhealthyThreshold < 1 {
+		unhealthyThreshold = 1
+	}
+	b.threshold = int32(unhealthyThreshold)
 	return b
+}
+
+// TryAcquire takes a concurrency slot without waiting. The returned function
+// releases it.
+func (b *Backend) TryAcquire() (release func(), ok bool) {
+	if b.sem == nil {
+		b.inFlight.Add(1)
+		return b.release, true
+	}
+	select {
+	case b.sem <- struct{}{}:
+		b.inFlight.Add(1)
+		return b.release, true
+	default:
+		return nil, false
+	}
+}
+
+// Acquire waits up to timeout for a concurrency slot.
+func (b *Backend) Acquire(ctx context.Context, timeout time.Duration) (release func(), err error) {
+	if b.sem == nil {
+		r, _ := b.TryAcquire()
+		return r, nil
+	}
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case b.sem <- struct{}{}:
+		b.inFlight.Add(1)
+		return b.release, nil
+	case <-t.C:
+		return nil, ErrBusy
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (b *Backend) release() {
+	b.inFlight.Add(-1)
+	if b.sem != nil {
+		<-b.sem
+	}
+}
+
+// InFlight returns the number of requests currently sent to this backend.
+func (b *Backend) InFlight() int64 { return b.inFlight.Load() }
+
+// Healthy reports whether the backend is considered up.
+func (b *Backend) Healthy() bool { return !b.down.Load() }
+
+// ReportSuccess records a successful call or probe. It returns true when the
+// backend went from down to up.
+func (b *Backend) ReportSuccess() bool {
+	b.fails.Store(0)
+	return b.down.CompareAndSwap(true, false)
+}
+
+// ReportFailure records a failed call or probe. It returns true when the
+// backend went from up to down.
+func (b *Backend) ReportFailure() bool {
+	if b.fails.Add(1) >= b.threshold {
+		return b.down.CompareAndSwap(false, true)
+	}
+	return false
 }
 
 // Name returns the configured backend name.

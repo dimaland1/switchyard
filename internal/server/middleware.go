@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"regexp"
 	"runtime/debug"
+	"strconv"
 	"time"
 
 	"github.com/dimaland1/switchyard/internal/openai"
@@ -16,14 +17,18 @@ import (
 
 // reqInfo collects what the handlers learn about a request, for the access log.
 type reqInfo struct {
-	ID       string
-	Model    string
-	Backend  string
-	Stream   bool
-	Attempts int
-	TTFT     time.Duration
-	Usage    *openai.Usage
-	Outcome  string // "", "client_closed", "stream_error", ...
+	ID         string
+	Chat       bool // a chat completions request
+	KnownModel bool // Model is served by the gateway (safe as a metric label)
+	Cache      string
+	cacheKey   string
+	Model      string
+	Backend    string
+	Stream     bool
+	Attempts   int
+	TTFT       time.Duration
+	Usage      *openai.Usage
+	Outcome    string // "", "client_closed", "stream_error", ...
 }
 
 type ctxKey struct{}
@@ -116,7 +121,7 @@ func (s *Server) logRequest(r *http.Request, rec *recorder, info *reqInfo, d tim
 		slog.Int("status", status),
 		slog.Float64("duration_ms", float64(d.Microseconds())/1000),
 	}
-	if info.Model != "" {
+	if info.Chat && info.Model != "" {
 		attrs = append(attrs,
 			slog.String("model", info.Model),
 			slog.String("backend", info.Backend),
@@ -136,9 +141,42 @@ func (s *Server) logRequest(r *http.Request, rec *recorder, info *reqInfo, d tim
 	if info.Outcome != "" {
 		attrs = append(attrs, slog.String("outcome", info.Outcome))
 	}
+	if info.Cache != "" {
+		attrs = append(attrs, slog.String("cache", info.Cache))
+	}
+	s.record(info, status, d)
 	level := slog.LevelInfo
 	if status >= 500 {
 		level = slog.LevelWarn
 	}
 	s.log.LogAttrs(r.Context(), level, "request", attrs...)
+}
+
+// record updates the request metrics. Only model names the gateway serves are
+// used as labels: echoing arbitrary client input would let anyone create
+// unbounded label values.
+func (s *Server) record(info *reqInfo, status int, d time.Duration) {
+	if !info.Chat {
+		return
+	}
+	model := "unknown"
+	if info.KnownModel {
+		model = info.Model
+	}
+	backend := info.Backend
+	if backend == "" {
+		backend = "none"
+	}
+	s.metrics.Requests.WithLabelValues(model, backend, strconv.Itoa(status)).Inc()
+	s.metrics.Duration.WithLabelValues(model, strconv.FormatBool(info.Stream)).Observe(d.Seconds())
+	if info.Cache == "hit" {
+		return
+	}
+	if info.TTFT > 0 {
+		s.metrics.TTFT.WithLabelValues(model, backend).Observe(info.TTFT.Seconds())
+	}
+	if info.Usage != nil {
+		s.metrics.Tokens.WithLabelValues(model, backend, "prompt").Add(float64(info.Usage.PromptTokens))
+		s.metrics.Tokens.WithLabelValues(model, backend, "completion").Add(float64(info.Usage.CompletionTokens))
+	}
 }

@@ -2,6 +2,19 @@
 listen: ":4000"
 shutdown_timeout: 30s
 log_level: info
+# Serve /metrics, /healthz and /readyz on a separate, private port.
+admin_listen: "127.0.0.1:4001"
+
+health_check:
+  interval: 10s
+  timeout: 2s
+  unhealthy_threshold: 3
+
+# Cache complete answers to deterministic requests (temperature 0).
+cache:
+  enabled: true
+  max_entries: 1000
+  ttl: 5m
 
 backends:
   # qk, the Rust CPU inference engine (github.com/dimaland1/qk): `qk serve <model.gguf>`
@@ -10,6 +23,10 @@ backends:
     # Prompt processing on a CPU can take a while before the first token.
     first_byte_timeout: 5m
     idle_timeout: 2m
+    # qk serves one request at a time: a second request goes to the next
+    # target of its model, or waits up to queue_timeout if there is none.
+    max_concurrent: 1
+    queue_timeout: 2m
 
   # llama.cpp server: `llama-server -m model.gguf --port 8081`
   - name: llamacpp
