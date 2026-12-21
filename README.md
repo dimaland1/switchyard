@@ -19,7 +19,7 @@ phases and their completion criteria are in [ROADMAP.md](ROADMAP.md).
 | 3 | API keys, rate limits, quotas, usage in PostgreSQL, docker compose | done |
 | 4 | Usage and audit events: outbox, NATS JetStream, idempotent consumer | done |
 | 5 | OpenTelemetry traces, Prometheus, Grafana dashboard, Jaeger | done |
-| 6 | Load test with measured numbers | planned |
+| 6 | Load test with measured numbers | done |
 
 ## What it does today
 
@@ -181,12 +181,36 @@ CI (GitHub Actions) runs gofmt, go vet, golangci-lint, the unit tests and the
 PostgreSQL and NATS integration tests with the race detector, and builds the binaries
 and the Docker image.
 
+## Measured numbers
+
+`scripts/loadtest.sh` runs the same load straight against `mockllm` and then
+through the gateway, so the difference is the gateway's own cost. Everything
+ran on one machine (Ryzen 5 7600, 32 GB, Windows 11; PostgreSQL and NATS in
+Docker), load generator included, on 2026-12-21. Full table, setup and caveats
+in [docs/benchmarks.md](docs/benchmarks.md).
+
+| | direct to backend | through Switchyard |
+|---|---|---|
+| mean time per request, 1 worker, instant backend | 0.06 ms | 0.17 ms |
+| throughput, 64 workers, instant backend | 83,679 req/s | 41,693 req/s |
+| p99 latency, 64 workers, instant backend | 3.29 ms | 4.86 ms |
+| same, with key checks, usage records and events | | 38,398 req/s, p99 5.70 ms |
+| time to first chunk p50, 64 streams, backend with 50 ms to first token | 50.36 ms | 50.55 ms (50.57 ms with the full stack) |
+
+The instant backend shows the gateway's ceiling; the paced backend shows what
+a client of a real model sees: a fraction of a millisecond. The usage writer
+has its own ceiling, about 12,000 records/s here; above it, records are dropped
+and counted rather than slowing requests. The first load test found a lower
+ceiling (about 5,000 records/s, 88 % dropped at 40,000 req/s), which is why
+usage batches are now inserted with one statement per table.
+
 ## Layout
 
 ```
 cmd/switchyard     the gateway
 cmd/usage-consumer reads events, maintains daily aggregates
 cmd/mockllm        fake OpenAI-compatible backend for tests and load tests
+cmd/loadgen        load generator: throughput, latency, time to first chunk
 internal/config    YAML configuration, defaults, validation
 internal/openai    the parts of the OpenAI API the gateway reads or rewrites
 internal/sse       server-sent events reader that keeps raw bytes for relaying
@@ -205,6 +229,8 @@ internal/consumer  idempotent event handling, retries, dead letters
 internal/telemetry OpenTelemetry setup
 internal/app       wiring, listeners, graceful shutdown
 deploy/            configuration for docker compose, Prometheus, Grafana
+scripts/           load test
+docs/              measured results
 ```
 
 ## Authorship
