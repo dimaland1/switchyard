@@ -36,7 +36,7 @@ A gateway gives one place for:
             │                                     │  └──► backend B (llama.cpp)      │
             │                                     │       (fallback, health)         │
             │      usage writer (batched) ──► PostgreSQL: usage_records + outbox     │
-            │      outbox relay ────────────► NATS JetStream (subject usage.*)       │
+            │      outbox relay ────────────► NATS JetStream (switchyard.usage, .audit)│
             └────────────────────────────────────────────────────────────────────────┘
                                                               │
                          usage-consumer (separate process) ◄──┘
@@ -184,10 +184,24 @@ marking it. Two layers make duplicates harmless:
    transaction as the aggregate update; a conflict on that primary key means the
    event was already applied and the message is just acknowledged.
 
-**Retries.** The consumer uses a durable pull consumer with explicit acks. A
-failed database write is `Nak`ed with a growing delay; after `max_deliver`
-attempts the message is published to a dead-letter subject (`usage.dlq`) and
-terminated, so one poison message cannot block the stream.
+**Retries.** The consumer uses a durable pull consumer with explicit acks.
+A failed database write is `Nak`ed with a growing delay (1 s, 2 s, 4 s...,
+capped at 30 s). On the fifth delivery, or at once for a message that cannot
+be decoded, the message is copied to a dead-letter subject
+(`switchyard.dlq.usage` or `switchyard.dlq.audit`, with the error and the
+attempt count in headers) and terminated, so one poison message cannot block
+the stream. If even the dead-letter publish fails, the message is left for
+redelivery rather than dropped.
+
+**Audit events.** Creating or revoking a key writes a `key.created` /
+`key.revoked` event to the outbox in the same transaction as the key change.
+The consumer stores them in `audit_log`.
+
+**NATS down.** The gateway starts and serves even if NATS is unreachable:
+events accumulate in the outbox (`switchyard_outbox_backlog`) and are
+published when the connection comes back. An integration test covers it: five
+requests with NATS unreachable leave five rows waiting; a gateway started
+with NATS then publishes them and the consumer aggregates all five.
 
 **Why NATS JetStream rather than Kafka/Redpanda.** One small binary, persistent
 streams, per-message acks and server-side deduplication are all that this load

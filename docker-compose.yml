@@ -1,5 +1,5 @@
-# The whole stack on one machine: two fake backends, PostgreSQL and the
-# gateway. `docker compose up --build`, then see the README.
+# The whole stack on one machine: two fake backends, PostgreSQL, NATS
+# JetStream, the gateway and the usage consumer. `docker compose up --build`, then see the README.
 services:
   postgres:
     image: postgres:17-alpine
@@ -13,6 +13,12 @@ services:
       interval: 2s
       timeout: 2s
       retries: 20
+
+  nats:
+    image: nats:2-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    ports: ["4222:4222", "8222:8222"]
+    volumes: ["nats-data:/data"]
 
   # Two fake OpenAI-compatible backends standing in for real engines.
   mock-a:
@@ -29,6 +35,7 @@ services:
     command: ["serve", "-config", "/etc/switchyard/switchyard.yaml"]
     environment:
       SWITCHYARD_DATABASE_URL: postgres://switchyard:switchyard@postgres:5432/switchyard?sslmode=disable
+      SWITCHYARD_NATS_URL: nats://nats:4222
     volumes:
       - ./deploy/switchyard.compose.yaml:/etc/switchyard/switchyard.yaml:ro
     ports:
@@ -38,3 +45,19 @@ services:
       postgres: {condition: service_healthy}
       mock-a: {condition: service_started}
       mock-b: {condition: service_started}
+      nats: {condition: service_started}
+
+  usage-consumer:
+    build: .
+    entrypoint: ["/usr/local/bin/usage-consumer"]
+    environment:
+      SWITCHYARD_DATABASE_URL: postgres://switchyard:switchyard@postgres:5432/switchyard?sslmode=disable
+      SWITCHYARD_NATS_URL: nats://nats:4222
+    ports: ["9100:9100"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      nats: {condition: service_started}
+      switchyard: {condition: service_started}
+
+volumes:
+  nats-data:

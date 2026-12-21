@@ -17,7 +17,7 @@ phases and their completion criteria are in [ROADMAP.md](ROADMAP.md).
 | 1 | Proxy to one backend: streaming, tool calls, timeouts, graceful shutdown, tests, CI | done |
 | 2 | Several backends: routing, health checks, fallback, concurrency limits, cache, metrics | done |
 | 3 | API keys, rate limits, quotas, usage in PostgreSQL, docker compose | done |
-| 4 | Usage events: outbox, NATS JetStream, idempotent consumer | planned |
+| 4 | Usage and audit events: outbox, NATS JetStream, idempotent consumer | done |
 | 5 | OpenTelemetry traces, Grafana dashboard | planned |
 | 6 | Load test with measured numbers | planned |
 
@@ -68,6 +68,16 @@ phases and their completion criteria are in [ROADMAP.md](ROADMAP.md).
   batches off the request path. If the database is slow the batch is retried;
   if the queue fills up, records are dropped and counted rather than slowing
   requests down.
+- Usage and audit events (key created, key revoked) go to NATS JetStream
+  through a transactional outbox: the event row is written in the same
+  transaction as the usage record or the key change, and a relay publishes it
+  with its event id as `Nats-Msg-Id`, so JetStream drops a re-publish.
+  If NATS is down, events wait in the outbox and the gateway keeps serving.
+- `usage-consumer`, a separate process, reads the events with a durable pull
+  consumer and keeps daily aggregates per key, model and backend. Each event id
+  is recorded in the same transaction as its effect, so a redelivered event
+  counts once. Failures are retried with a growing delay; after five attempts,
+  or for a message that does not decode, it goes to a dead-letter subject.
 - SQL migrations embedded in the binary (`switchyard migrate`, or on start),
   serialized with a PostgreSQL advisory lock.
 - `GET /v1/models`, `GET /healthz` (liveness), `GET /readyz` (at least one
@@ -107,7 +117,8 @@ To put it in front of real engines, start from
 
 ### The whole stack with docker compose
 
-Two fake backends, PostgreSQL and the gateway (configuration in
+Two fake backends, PostgreSQL, NATS JetStream, the gateway and the usage
+consumer (configuration in
 [`deploy/switchyard.compose.yaml`](deploy/switchyard.compose.yaml)):
 
 ```sh
@@ -117,7 +128,9 @@ KEY=$(docker compose exec -T switchyard /usr/local/bin/switchyard keys create \
 curl localhost:4000/v1/chat/completions -H "Authorization: Bearer $KEY" \
   -d '{"model":"chat","messages":[{"role":"user","content":"hi"}]}'
 docker compose exec postgres psql -U switchyard -c 'select * from usage_records'
-curl -s localhost:4001/metrics | grep ^switchyard_
+docker compose exec postgres psql -U switchyard -c 'select * from usage_daily'
+curl -s localhost:4001/metrics | grep ^switchyard_      # gateway
+curl -s localhost:9100/metrics | grep ^switchyard_      # consumer
 docker compose stop mock-a   # requests now go to mock-b
 ```
 
@@ -126,9 +139,11 @@ docker compose stop mock-a   # requests now go to mock-b
 ```sh
 go test -race ./...
 
-# integration tests against PostgreSQL (each test creates its own database)
-docker compose up -d postgres
+# integration tests against PostgreSQL and NATS (each test creates its own
+# database and resets the stream)
+docker compose up -d postgres nats
 SWITCHYARD_TEST_DATABASE_URL='postgres://switchyard:switchyard@localhost:5432/switchyard?sslmode=disable' \
+SWITCHYARD_TEST_NATS_URL=nats://localhost:4222 \
   go test -tags=integration -race ./...
 ```
 
@@ -150,13 +165,14 @@ apply once, a key's lifecycle (accepted, usage row with the right token
 counts, revoked and refused), and a quota that survives a gateway restart.
 
 CI (GitHub Actions) runs gofmt, go vet, golangci-lint, the unit tests and the
-PostgreSQL integration tests with the race detector, and builds the binaries
+PostgreSQL and NATS integration tests with the race detector, and builds the binaries
 and the Docker image.
 
 ## Layout
 
 ```
 cmd/switchyard     the gateway
+cmd/usage-consumer reads events, maintains daily aggregates
 cmd/mockllm        fake OpenAI-compatible backend for tests and load tests
 internal/config    YAML configuration, defaults, validation
 internal/openai    the parts of the OpenAI API the gateway reads or rewrites
@@ -171,6 +187,8 @@ internal/auth      API keys: configuration keys, database keys with a lookup cac
 internal/limits    per-key token bucket and daily token quota
 internal/store     PostgreSQL: keys, usage records, embedded migrations
 internal/usage     batched usage writer
+internal/events    event types, JetStream stream, outbox relay
+internal/consumer  idempotent event handling, retries, dead letters
 internal/app       wiring, listeners, graceful shutdown
 deploy/            configuration for docker compose
 ```

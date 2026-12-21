@@ -6,6 +6,9 @@ database:
   url: ${SWITCHYARD_DATABASE_URL}
   migrate_on_start: true
 
+events:
+  nats_url: ${SWITCHYARD_NATS_URL}
+
 cache:
   enabled: true
 

@@ -92,6 +92,7 @@ models:
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(st.Close) // runs after g.stop (cleanups run last-in first-out)
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	done := make(chan error, 1)
 	go func() { done <- a.Run(ctx, ln, nil) }()
@@ -103,7 +104,6 @@ models:
 			if err := <-done; err != nil {
 				t.Error(err)
 			}
-			st.Close()
 		})
 	}
 	t.Cleanup(g.stop)
@@ -144,15 +144,19 @@ func TestMigrationsAreIdempotentAndSerialized(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	applied := 0
+	// The advisory lock serializes the runs: the first applies everything,
+	// the others find nothing to do.
+	runsThatApplied := 0
 	for i := range results {
 		if errs[i] != nil {
 			t.Fatal(errs[i])
 		}
-		applied += len(results[i])
+		if len(results[i]) > 0 {
+			runsThatApplied++
+		}
 	}
-	if applied != 1 {
-		t.Fatalf("three concurrent runs applied %d migrations in total, want 1", applied)
+	if runsThatApplied != 1 {
+		t.Fatalf("%d runs applied migrations, want exactly 1: %v", runsThatApplied, results)
 	}
 }
 
