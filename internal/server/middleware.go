@@ -12,8 +12,15 @@ import (
 	"strconv"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/dimaland1/switchyard/internal/auth"
 	"github.com/dimaland1/switchyard/internal/openai"
+	"github.com/dimaland1/switchyard/internal/telemetry"
 )
 
 // reqInfo collects what the handlers learn about a request, for the access log.
@@ -91,11 +98,21 @@ func (s *Server) observe(next http.Handler) http.Handler {
 			id = newID()
 		}
 		info := &reqInfo{ID: id}
-		ctx := context.WithValue(r.Context(), ctxKey{}, info)
+		ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+		ctx, span := telemetry.Tracer().Start(ctx, r.Method+" "+r.URL.Path,
+			trace.WithSpanKind(trace.SpanKindServer),
+			trace.WithAttributes(
+				attribute.String("http.request.method", r.Method),
+				attribute.String("url.path", r.URL.Path),
+				attribute.String("switchyard.request_id", id),
+			))
+		ctx = context.WithValue(ctx, ctxKey{}, info)
 		w.Header().Set("X-Request-Id", id)
 		rec := &recorder{ResponseWriter: w}
 
 		defer func() {
+			defer span.End()
+			defer func() { annotateSpan(span, info, rec.status) }()
 			if p := recover(); p != nil {
 				if err, ok := p.(error); ok && errors.Is(err, http.ErrAbortHandler) {
 					panic(p)
@@ -184,5 +201,38 @@ func (s *Server) record(info *reqInfo, status int, d time.Duration) {
 	if info.Usage != nil {
 		s.metrics.Tokens.WithLabelValues(model, backend, "prompt").Add(float64(info.Usage.PromptTokens))
 		s.metrics.Tokens.WithLabelValues(model, backend, "completion").Add(float64(info.Usage.CompletionTokens))
+	}
+}
+
+func annotateSpan(span trace.Span, info *reqInfo, status int) {
+	if info.Outcome == "client_closed" {
+		status = 499
+	}
+	span.SetAttributes(attribute.Int("http.response.status_code", status))
+	if info.Chat {
+		span.SetAttributes(
+			attribute.String("switchyard.model", info.Model),
+			attribute.String("switchyard.backend", info.Backend),
+			attribute.Bool("switchyard.stream", info.Stream),
+			attribute.Int("switchyard.attempts", info.Attempts),
+		)
+		if info.Cache != "" {
+			span.SetAttributes(attribute.String("switchyard.cache", info.Cache))
+		}
+		if info.Usage != nil {
+			span.SetAttributes(
+				attribute.Int("gen_ai.usage.input_tokens", info.Usage.PromptTokens),
+				attribute.Int("gen_ai.usage.output_tokens", info.Usage.CompletionTokens),
+			)
+		}
+	}
+	if info.Key != nil {
+		span.SetAttributes(attribute.String("switchyard.key", info.Key.Name))
+	}
+	if info.Outcome != "" {
+		span.SetAttributes(attribute.String("switchyard.outcome", info.Outcome))
+	}
+	if status >= 500 {
+		span.SetStatus(codes.Error, http.StatusText(status))
 	}
 }

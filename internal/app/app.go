@@ -26,6 +26,7 @@ import (
 	"github.com/dimaland1/switchyard/internal/router"
 	"github.com/dimaland1/switchyard/internal/server"
 	"github.com/dimaland1/switchyard/internal/store"
+	"github.com/dimaland1/switchyard/internal/telemetry"
 	"github.com/dimaland1/switchyard/internal/usage"
 )
 
@@ -40,12 +41,19 @@ type App struct {
 	usage    *usage.Writer // nil without a database
 	nc       *nats.Conn    // nil without events
 	relay    *events.Relay // nil without events
+
+	stopTracing func(context.Context) error
 }
 
 // New builds the gateway from its configuration. With a database it
 // connects, and migrates if migrate_on_start is set.
 func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error) {
 	a := &App{cfg: cfg, log: log}
+	stopTracing, err := telemetry.Init(ctx, cfg.Tracing)
+	if err != nil {
+		return nil, fmt.Errorf("tracing: %w", err)
+	}
+	a.stopTracing = stopTracing
 	byName := map[string]*backend.Backend{}
 	for _, bc := range cfg.Backends {
 		b := backend.New(bc, cfg.HealthCheck.UnhealthyThreshold)
@@ -227,6 +235,9 @@ func (a *App) Run(ctx context.Context, ln, adminLn net.Listener) error {
 	}
 	if a.store != nil {
 		a.store.Close()
+	}
+	if err := a.stopTracing(shutdownCtx); err != nil {
+		a.log.Warn("flushing traces", "error", err)
 	}
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		errs = append(errs, serveErr)

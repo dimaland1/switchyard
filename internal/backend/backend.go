@@ -16,6 +16,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+
 	"github.com/dimaland1/switchyard/internal/config"
 )
 
@@ -162,6 +165,8 @@ func (b *Backend) ChatCompletions(ctx context.Context, body []byte, hdr http.Hea
 	if b.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+b.apiKey)
 	}
+	// W3C traceparent, so a backend that traces joins the same trace.
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 	resp, err := b.client.Do(req)
 	if err != nil {
 		cancel(nil)

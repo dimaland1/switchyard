@@ -12,6 +12,10 @@ import (
 	"strconv"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/dimaland1/switchyard/internal/auth"
 	"github.com/dimaland1/switchyard/internal/backend"
 	"github.com/dimaland1/switchyard/internal/cache"
@@ -21,6 +25,7 @@ import (
 	"github.com/dimaland1/switchyard/internal/openai"
 	"github.com/dimaland1/switchyard/internal/router"
 	"github.com/dimaland1/switchyard/internal/sse"
+	"github.com/dimaland1/switchyard/internal/telemetry"
 	"github.com/dimaland1/switchyard/internal/usage"
 )
 
@@ -222,7 +227,15 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, req *openai.Reque
 		}
 		info.Attempts++
 		info.Backend = t.Backend.Name()
-		err := s.attempt(w, r, req, t)
+		ctx, span := telemetry.Tracer().Start(r.Context(), "backend attempt",
+			trace.WithSpanKind(trace.SpanKindClient),
+			trace.WithAttributes(
+				attribute.String("switchyard.backend", t.Backend.Name()),
+				attribute.String("switchyard.upstream_model", t.Model),
+				attribute.Int("switchyard.attempt", info.Attempts),
+			))
+		defer span.End()
+		err := s.attempt(w, r.WithContext(ctx), req, t)
 		if err == nil {
 			return true
 		}
@@ -230,6 +243,8 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, req *openai.Reque
 		if !errors.As(err, &ae) {
 			ae = &attemptError{status: http.StatusBadGateway, code: "upstream_error", kind: "transport", retryable: true, err: err}
 		}
+		span.RecordError(ae.err)
+		span.SetStatus(codes.Error, ae.kind)
 		if r.Context().Err() != nil {
 			info.Outcome = "client_closed"
 			return true
@@ -423,6 +438,7 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, req *openai
 		}
 		if info.TTFT == 0 {
 			info.TTFT = time.Since(start)
+			trace.SpanFromContext(r.Context()).AddEvent("first chunk")
 		}
 		if _, err := w.Write(ev.Raw); err != nil {
 			info.Outcome = "client_closed"

@@ -28,6 +28,7 @@ type Config struct {
 	Auth        Auth        `yaml:"auth"`
 	Usage       Usage       `yaml:"usage"`
 	Events      Events      `yaml:"events"`
+	Tracing     Tracing     `yaml:"tracing"`
 
 	Backends []Backend `yaml:"backends"`
 	Models   []Model   `yaml:"models"`
@@ -79,6 +80,16 @@ type Events struct {
 	NATSURL       string        `yaml:"nats_url"`
 	RelayInterval time.Duration `yaml:"relay_interval"`
 	BatchSize     int           `yaml:"batch_size"`
+}
+
+// Tracing configures OpenTelemetry. Without an endpoint no spans are
+// exported.
+type Tracing struct {
+	// OTLPEndpoint is the full OTLP/HTTP traces URL, for example
+	// http://jaeger:4318/v1/traces.
+	OTLPEndpoint string  `yaml:"otlp_endpoint"`
+	ServiceName  string  `yaml:"service_name"`
+	SampleRatio  float64 `yaml:"sample_ratio"`
 }
 
 // Cache configures the response cache for deterministic requests.
@@ -206,6 +217,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Events.BatchSize == 0 {
 		c.Events.BatchSize = 100
+	}
+	if c.Tracing.ServiceName == "" {
+		c.Tracing.ServiceName = "switchyard"
+	}
+	if c.Tracing.SampleRatio == 0 {
+		c.Tracing.SampleRatio = 1
 	}
 	if c.Cache.MaxEntries == 0 {
 		c.Cache.MaxEntries = 1000
