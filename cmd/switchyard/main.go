@@ -106,7 +106,14 @@ func openStore(path string) (*store.Store, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return store.Open(ctx, cfg.Database.URL)
+	st, err := store.Open(ctx, cfg.Database.URL)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Events.NATSURL != "" {
+		st.EnableOutbox() // key changes become audit events
+	}
+	return st, nil
 }
 
 func migrate(args []string) error {

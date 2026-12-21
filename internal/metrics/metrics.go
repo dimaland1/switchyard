@@ -109,3 +109,25 @@ func (m *Metrics) RegisterUsageWriter(w UsageWriterStats) {
 		}, func() float64 { return float64(w.FlushErrors()) }),
 	)
 }
+
+// RelayStats is what the outbox relay exposes.
+type RelayStats interface {
+	Published() int64
+	Failures() int64
+	Backlog() int64
+}
+
+// RegisterRelay exports the outbox relay's counters.
+func (m *Metrics) RegisterRelay(r RelayStats) {
+	m.Registry.MustRegister(
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "switchyard_outbox_published_total", Help: "Outbox events published to JetStream.",
+		}, func() float64 { return float64(r.Published()) }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "switchyard_outbox_failures_total", Help: "Failed relay rounds (NATS or database unavailable).",
+		}, func() float64 { return float64(r.Failures()) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "switchyard_outbox_backlog", Help: "Outbox events not yet published.",
+		}, func() float64 { return float64(r.Backlog()) }),
+	)
+}

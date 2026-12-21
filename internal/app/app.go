@@ -11,12 +11,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/dimaland1/switchyard/internal/auth"
 	"github.com/dimaland1/switchyard/internal/backend"
 	"github.com/dimaland1/switchyard/internal/cache"
 	"github.com/dimaland1/switchyard/internal/config"
+	"github.com/dimaland1/switchyard/internal/events"
 	"github.com/dimaland1/switchyard/internal/health"
 	"github.com/dimaland1/switchyard/internal/limits"
 	"github.com/dimaland1/switchyard/internal/metrics"
@@ -35,6 +38,8 @@ type App struct {
 	server   *server.Server
 	store    *store.Store  // nil without a database
 	usage    *usage.Writer // nil without a database
+	nc       *nats.Conn    // nil without events
+	relay    *events.Relay // nil without events
 }
 
 // New builds the gateway from its configuration. With a database it
@@ -67,6 +72,12 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 				log.Info("migration applied", "name", m)
 			}
 		}
+		if cfg.Events.NATSURL != "" {
+			if err := a.connectEvents(); err != nil {
+				st.Close()
+				return nil, err
+			}
+		}
 		opts.Auth = auth.NewDB(st, cfg.Auth.CacheTTL)
 		opts.Quota = limits.NewQuota(st)
 		a.usage = usage.NewWriter(st, log, cfg.Usage.QueueSize, cfg.Usage.BatchSize, cfg.Usage.FlushInterval)
@@ -87,6 +98,30 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 	}
 	a.server = server.New(cfg, router.New(cfg, byName), log, opts)
 	return a, nil
+}
+
+// connectEvents enables the outbox and prepares the relay. The connection
+// is allowed to start while NATS is down: events wait in the outbox.
+func (a *App) connectEvents() error {
+	nc, err := nats.Connect(a.cfg.Events.NATSURL,
+		nats.Name("switchyard"),
+		nats.RetryOnFailedConnect(true),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(time.Second),
+	)
+	if err != nil {
+		return fmt.Errorf("nats: %w", err)
+	}
+	js, err := jetstream.New(nc)
+	if err != nil {
+		nc.Close()
+		return err
+	}
+	a.nc = nc
+	a.store.EnableOutbox()
+	a.relay = events.NewRelay(a.store.Pool(), js, a.log, a.cfg.Events.BatchSize, a.cfg.Events.RelayInterval)
+	a.metrics.RegisterRelay(a.relay)
+	return nil
 }
 
 // Handler returns the public handler. Without a separate admin listener it
@@ -139,6 +174,17 @@ func (a *App) Run(ctx context.Context, ln, adminLn net.Listener) error {
 	} else {
 		close(usageDone)
 	}
+	relayCtx, stopRelay := context.WithCancel(context.Background())
+	defer stopRelay()
+	relayDone := make(chan struct{})
+	if a.relay != nil {
+		go func() {
+			defer close(relayDone)
+			a.relay.Run(relayCtx)
+		}()
+	} else {
+		close(relayDone)
+	}
 
 	servers := []*http.Server{newHTTPServer(a.Handler(adminLn == nil))}
 	listeners := []net.Listener{ln}
@@ -173,6 +219,12 @@ func (a *App) Run(ctx context.Context, ln, adminLn net.Listener) error {
 	wg.Wait()
 	stopUsage()
 	<-usageDone
+	// Events not published by now stay in the outbox for the next start.
+	stopRelay()
+	<-relayDone
+	if a.nc != nil {
+		_ = a.nc.Drain()
+	}
 	if a.store != nil {
 		a.store.Close()
 	}

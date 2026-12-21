@@ -27,6 +27,7 @@ type Config struct {
 	Database    Database    `yaml:"database"`
 	Auth        Auth        `yaml:"auth"`
 	Usage       Usage       `yaml:"usage"`
+	Events      Events      `yaml:"events"`
 
 	Backends []Backend `yaml:"backends"`
 	Models   []Model   `yaml:"models"`
@@ -70,6 +71,14 @@ type Usage struct {
 	QueueSize     int           `yaml:"queue_size"`
 	BatchSize     int           `yaml:"batch_size"`
 	FlushInterval time.Duration `yaml:"flush_interval"`
+}
+
+// Events configures publication of usage and audit events to NATS
+// JetStream through the outbox table. It requires a database.
+type Events struct {
+	NATSURL       string        `yaml:"nats_url"`
+	RelayInterval time.Duration `yaml:"relay_interval"`
+	BatchSize     int           `yaml:"batch_size"`
 }
 
 // Cache configures the response cache for deterministic requests.
@@ -192,6 +201,12 @@ func (c *Config) applyDefaults() {
 	if c.Usage.FlushInterval == 0 {
 		c.Usage.FlushInterval = time.Second
 	}
+	if c.Events.RelayInterval == 0 {
+		c.Events.RelayInterval = 500 * time.Millisecond
+	}
+	if c.Events.BatchSize == 0 {
+		c.Events.BatchSize = 100
+	}
 	if c.Cache.MaxEntries == 0 {
 		c.Cache.MaxEntries = 1000
 	}
@@ -267,6 +282,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Database.URL != "" && len(c.Auth.Keys) > 0 {
 		errs = append(errs, errors.New("config: auth.keys cannot be used with a database; create keys with `switchyard keys create`"))
+	}
+	if c.Events.NATSURL != "" && c.Database.URL == "" {
+		errs = append(errs, errors.New("config: events need a database (they go through the outbox table)"))
 	}
 	for _, k := range c.Auth.Keys {
 		if k.Name == "" || k.KeyEnv == "" {

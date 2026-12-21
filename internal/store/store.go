@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -14,6 +15,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/dimaland1/switchyard/internal/events"
 )
 
 // ErrNotFound is returned when a key does not exist.
@@ -24,8 +27,14 @@ const KeyPrefix = "sk-sy-"
 
 // Store wraps a connection pool.
 type Store struct {
-	pool *pgxpool.Pool
+	pool   *pgxpool.Pool
+	outbox bool
 }
+
+// EnableOutbox makes every write that produces an event (usage records, key
+// creation and revocation) also insert the event into the outbox table, in
+// the same transaction.
+func (s *Store) EnableOutbox() { s.outbox = true }
 
 // Open connects and checks the connection.
 func Open(ctx context.Context, url string) (*Store, error) {
@@ -77,10 +86,16 @@ func NewKey() string {
 func (s *Store) CreateKey(ctx context.Context, name string, rpm int, dailyTokens int64) (string, *Key, error) {
 	plain := NewKey()
 	k := &Key{Name: name, Prefix: plain[:len(KeyPrefix)+6], RPM: rpm, DailyTokenQuota: dailyTokens}
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO api_keys (name, prefix, key_hash, rpm_limit, daily_token_quota)
-		VALUES ($1, $2, $3, $4, $5) RETURNING id, created_at`,
-		name, k.Prefix, HashKey(plain), rpm, dailyTokens).Scan(&k.ID, &k.CreatedAt)
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `
+			INSERT INTO api_keys (name, prefix, key_hash, rpm_limit, daily_token_quota)
+			VALUES ($1, $2, $3, $4, $5) RETURNING id, created_at`,
+			name, k.Prefix, HashKey(plain), rpm, dailyTokens).Scan(&k.ID, &k.CreatedAt)
+		if err != nil {
+			return err
+		}
+		return s.audit(ctx, tx, events.KeyCreated, name)
+	})
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -127,14 +142,29 @@ func (s *Store) ListKeys(ctx context.Context) ([]*Key, error) {
 
 // RevokeKey marks a key revoked. Revoking twice keeps the first date.
 func (s *Store) RevokeKey(ctx context.Context, name string) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE api_keys SET revoked_at = COALESCE(revoked_at, now()) WHERE name = $1`, name)
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE api_keys SET revoked_at = COALESCE(revoked_at, now()) WHERE name = $1`, name)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return s.audit(ctx, tx, events.KeyRevoked, name)
+	})
+}
+
+func (s *Store) audit(ctx context.Context, tx pgx.Tx, typ, keyName string) error {
+	if !s.outbox {
+		return nil
+	}
+	id := events.NewID()
+	payload, err := json.Marshal(events.Audit{EventID: events.FormatID(id), Time: time.Now().UTC(), Type: typ, KeyName: keyName})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	_, err = tx.Exec(ctx, `INSERT INTO outbox (event_id, subject, payload) VALUES ($1, $2, $3)`, id, events.SubjectAudit, payload)
+	return err
 }
 
 // TokensUsedSince sums prompt and completion tokens of a key since t.
@@ -168,11 +198,11 @@ type UsageRecord struct {
 // already stored is skipped, so retrying a batch is safe.
 func (s *Store) InsertUsage(ctx context.Context, recs []UsageRecord) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		return insertUsageTx(ctx, tx, recs)
+		return s.insertUsageTx(ctx, tx, recs)
 	})
 }
 
-func insertUsageTx(ctx context.Context, tx pgx.Tx, recs []UsageRecord) error {
+func (s *Store) insertUsageTx(ctx context.Context, tx pgx.Tx, recs []UsageRecord) error {
 	b := &pgx.Batch{}
 	for _, r := range recs {
 		var ttft *int64
@@ -187,6 +217,27 @@ func insertUsageTx(ctx context.Context, tx pgx.Tx, recs []UsageRecord) error {
 			ON CONFLICT (event_id) DO NOTHING`,
 			r.EventID, r.RequestID, r.KeyID, r.Model, r.Backend, r.Status, r.Stream, r.Cached,
 			r.UsageReported, r.PromptTokens, r.CompletionTokens, r.Duration.Milliseconds(), ttft, r.Time)
+		if s.outbox {
+			payload, err := json.Marshal(usageEvent(r))
+			if err != nil {
+				return err
+			}
+			b.Queue(`INSERT INTO outbox (event_id, subject, payload) VALUES ($1, $2, $3)
+				ON CONFLICT (event_id) DO NOTHING`, r.EventID, events.SubjectUsage, payload)
+		}
 	}
 	return tx.SendBatch(ctx, b).Close()
+}
+
+func usageEvent(r UsageRecord) events.Usage {
+	e := events.Usage{
+		EventID: events.FormatID(r.EventID), Time: r.Time, RequestID: r.RequestID,
+		Model: r.Model, Backend: r.Backend, Status: r.Status, Stream: r.Stream, Cached: r.Cached,
+		UsageReported: r.UsageReported, PromptTokens: r.PromptTokens, CompletionTokens: r.CompletionTokens,
+		DurationMS: r.Duration.Milliseconds(), TTFTMS: r.TTFT.Milliseconds(),
+	}
+	if r.KeyID != nil {
+		e.KeyID = *r.KeyID
+	}
+	return e
 }
