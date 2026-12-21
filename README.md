@@ -18,7 +18,7 @@ phases and their completion criteria are in [ROADMAP.md](ROADMAP.md).
 | 2 | Several backends: routing, health checks, fallback, concurrency limits, cache, metrics | done |
 | 3 | API keys, rate limits, quotas, usage in PostgreSQL, docker compose | done |
 | 4 | Usage and audit events: outbox, NATS JetStream, idempotent consumer | done |
-| 5 | OpenTelemetry traces, Grafana dashboard | planned |
+| 5 | OpenTelemetry traces, Prometheus, Grafana dashboard, Jaeger | done |
 | 6 | Load test with measured numbers | planned |
 
 ## What it does today
@@ -80,6 +80,15 @@ phases and their completion criteria are in [ROADMAP.md](ROADMAP.md).
   or for a message that does not decode, it goes to a dead-letter subject.
 - SQL migrations embedded in the binary (`switchyard migrate`, or on start),
   serialized with a PostgreSQL advisory lock.
+- OpenTelemetry traces (OTLP/HTTP): one server span per request, joined to
+  the caller's trace if it sent `traceparent`, and one child span per backend
+  attempt, so a fallback shows as a failed attempt followed by a successful
+  one. The trace context is forwarded to the backend.
+- A Grafana dashboard ([`deploy/grafana/dashboards/switchyard.json`](deploy/grafana/dashboards/switchyard.json)),
+  provisioned in the compose stack with Prometheus and Jaeger: traffic,
+  errors, latency and time-to-first-token percentiles, tokens, cache hit
+  ratio, rejections, backend health and in-flight requests, fallbacks, usage
+  writer, outbox backlog, consumer outcomes.
 - `GET /v1/models`, `GET /healthz` (liveness), `GET /readyz` (at least one
   backend healthy).
 - One JSON log line per request: request id, model, backend, status, duration,
@@ -133,6 +142,10 @@ curl -s localhost:4001/metrics | grep ^switchyard_      # gateway
 curl -s localhost:9100/metrics | grep ^switchyard_      # consumer
 docker compose stop mock-a   # requests now go to mock-b
 ```
+
+Grafana: http://localhost:3000 (anonymous read access, the Switchyard
+dashboard is the home page). Jaeger: http://localhost:16686, service
+`switchyard`. Prometheus: http://localhost:9090.
 
 ## Tests
 
@@ -189,8 +202,9 @@ internal/store     PostgreSQL: keys, usage records, embedded migrations
 internal/usage     batched usage writer
 internal/events    event types, JetStream stream, outbox relay
 internal/consumer  idempotent event handling, retries, dead letters
+internal/telemetry OpenTelemetry setup
 internal/app       wiring, listeners, graceful shutdown
-deploy/            configuration for docker compose
+deploy/            configuration for docker compose, Prometheus, Grafana
 ```
 
 ## Authorship

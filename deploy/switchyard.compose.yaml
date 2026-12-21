@@ -9,6 +9,9 @@ database:
 events:
   nats_url: ${SWITCHYARD_NATS_URL}
 
+tracing:
+  otlp_endpoint: http://jaeger:4318/v1/traces
+
 cache:
   enabled: true
 

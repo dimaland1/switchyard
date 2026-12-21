@@ -1,5 +1,6 @@
 # The whole stack on one machine: two fake backends, PostgreSQL, NATS
-# JetStream, the gateway and the usage consumer. `docker compose up --build`, then see the README.
+# JetStream, the gateway, the usage consumer, and Prometheus, Grafana and
+# Jaeger for observability. `docker compose up --build`, then see the README.
 services:
   postgres:
     image: postgres:17-alpine
@@ -58,6 +59,27 @@ services:
       postgres: {condition: service_healthy}
       nats: {condition: service_started}
       switchyard: {condition: service_started}
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes: ["./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+
+  jaeger:
+    image: jaegertracing/jaeger:latest
+    ports: ["16686:16686"]
+
+  grafana:
+    image: grafana/grafana:latest
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/switchyard.json
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus, jaeger]
 
 volumes:
   nats-data:

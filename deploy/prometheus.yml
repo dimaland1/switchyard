@@ -1,0 +1,7 @@
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: switchyard
+    static_configs: [{targets: ["switchyard:4001"]}]
+  - job_name: usage-consumer
+    static_configs: [{targets: ["usage-consumer:9100"]}]
